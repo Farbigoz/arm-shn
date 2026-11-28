@@ -1,0 +1,4 @@
+# MP709 USB relay (VID 16c0, PID 05df)
+# Allow non-root access via libusb (usbfs) and hidraw backends of hidapi.
+SUBSYSTEM=="usb", ATTR{idVendor}=="16c0", ATTR{idProduct}=="05df", MODE="0666"
+KERNEL=="hidraw*", ATTRS{idVendor}=="16c0", ATTRS{idProduct}=="05df", MODE="0666"

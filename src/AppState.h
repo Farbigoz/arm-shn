@@ -1,0 +1,211 @@
+#pragma once
+
+// Центральное состояние АРМ-ШН: слияние телеметрии, TTL-контроль и запись
+// архива. Схема и UDP-мониторы подключаются сигналами. Воспроизведение
+// архива — PlaybackDriver (PlaybackDriver.h, v1.0.4).
+
+#include "ArchiveReader.h"
+#include "ArchiveWriter.h"
+#include "Umrec.h"
+#include "UmrecMarks.h"
+#include "SchemeConfig.h"
+#include "TelemetryTypes.h"
+#include "UdpTelemetry.h"
+
+#include <QElapsedTimer>
+#include <QMap>
+#include <QObject>
+#include <QScopedPointer>
+#include <QSet>
+#include <QThread>
+#include <QTimer>
+
+class AppState;
+
+#include "PlaybackDriver.h"
+
+class AppState : public QObject {
+    Q_OBJECT
+public:
+    explicit AppState(QObject *parent = nullptr);
+
+    void setScheme(const SchemeConfig &cfg);
+    const SchemeConfig &scheme() const { return m_scheme; }
+    SchemeSettings &settings() { return m_settings; }
+
+    // v1.0.6: живое зеркало телеметрии (приём НЕ останавливается при
+    // воспроизведении архива — запись идёт всегда). Использует
+    // RelayController для контроля ошибок: реле MP709 управляется по
+    // ЖИВОМУ состоянию сети, а не по отображаемому архиву
+    const QMap<int, utr::UtrData> &liveUtrs() const { return m_liveUtrs; }
+    const SchemeSettings &settings() const { return m_settings; }
+    void settingsChanged(); // вызвать после ручного изменения настроек
+
+    // --- данные УТР ---------------------------------------------------------
+    // Отображаемое состояние: в оперативном режиме — живые данные,
+    // при воспроизведении архива — данные из архива.
+    QMap<int, utr::UtrData> utrs() const { return m_utrs; }
+    bool hasUtr(int module) const { return m_utrs.contains(module); }
+    utr::UtrData utr(int module) const { return m_utrs.value(module); }
+    QList<int> modules() const { return m_utrs.keys(); }
+    bool isAlive(const utr::UtrData &d) const;
+    // Раунд 44 (П2): жив ли порт ВОЛС (индекс 0 — порт ВОЛС 1,
+    // 1 — порт ВОЛС 2; laneid инвертирован при записи — Раунд 46):
+    // кадры в этот порт приходят позже TTL
+    bool isLaneAlive(const utr::UtrData &d, int lane) const;
+
+    // --- сетевые события (от UDP/Fsfb2 мониторов MainWindow) ----------------
+    void applyLiveBatch(const TelemetryBatch &batch);
+    void networkStateChanged(bool up);
+
+    // --- текущее время приложения (TTL-часы) --------------------------------
+    quint64 nowMs() const;
+    bool isPlaybackMode() const { return m_playback.isOpen(); }
+
+    // TTL для проверки «данные приходят»: в оперативном режиме — из настроек,
+    // при воспроизведении архива — расширенный (запись содержит только
+    // изменения, поэтому модуль «молчит» до ближайшего FULL-снимка).
+    int ttlForMode() const;
+    // Наибольший интервал FULL-снимков открытого файла архива
+    quint64 playbackFullGapMs() const { return m_playback.fullGapMs(); }
+
+    // Возврат к живым данным после закрытия архива: восстановить
+    // отображаемое состояние из накопленных живых данных.
+    void endPlaybackRestore();
+    // Переключение отображения на архив (вызывается PlaybackDriver при
+    // открытии файла): накопленное отображаемое состояние (живое зеркало
+    // или данные предыдущего файла) сбрасывается — УТР, которых нет
+    // в этом архиве, показывают «НЕТ ДАННЫХ», а не зависшие живые
+    // данные с метками реального времени (замечание оператора:
+    // при воспроизведении места, где в сети было только 2 УТР,
+    // остальные не стали magenta).
+    void beginPlaybackReset();
+
+    // Бесшовное переключение файла архива: после применения якоря нового
+    // файла привести кэш активности (edge-детектор сообщений журнала)
+    // в ТОЧНОЕ соответствие отображаемому состоянию — открытие и
+    // переключение файла НЕ порождают дюжину сообщений «связь
+    // восстановлена (архив)». Сообщения остаются для реальных переходов
+    // ВО ВРЕМЯ воспроизведения: потеря данных по TTL и возврат данных.
+    void rebaseAliveToDisplayed();
+
+    // --- архив ---------------------------------------------------------------
+    void setArchiveRoot(const QString &root) { m_archiveRoot = root; }
+    QString archiveRoot() const { return m_archiveRoot; }
+    void setRecording(bool on);
+    // Запись сырой udiag-датаграммы в захват .umrec (по сигналу
+    // UdpTelemetry::rawDatagram из MainWindow; состояние захвата — как
+    // у основного архива: пишет, когда включена запись)
+    void recordRawDatagram(const QByteArray &payload, quint32 srcIp,
+                            quint16 srcPort, quint16 dstPort);
+    // Воспроизведение .umrec: перенос накопленного живого зеркала
+    // в отображение с файловым временем (вызывает PlaybackDriver)
+    void applyLiveAsArchived(quint64 wallMs, bool quiet = false);
+    // Раунд 49 (П1): подавление utrChanged на время перемотки (прогон
+    // без перерисовки на каждую запись; пачка — после прогона)
+    void setPlaybackQuiet(bool on) { m_playbackQuiet = on; }
+    // Последнее сообщение схемы источника (для вписывания в начало
+    // файлов .umrec — как knownSchemas() unimon); вызывается парсером
+    // при каждой собранной схеме
+    void noteSchemaMessage(int source, const QByteArray &msg);
+    // Захват .umrec пишется тем же переключателем, что и основной архив
+    bool umrecActive() const { return m_umrec.isActive(); }
+    // Метки захвата .umrec (unimon v1.0.2, library.md «Метки в архиве»):
+    // файл <архив>.umrec.marks.json рядом с файлом часа. АРМ-ШН как
+    // host-программа ставит метки «host» на события приёма и пишет
+    // описание файла; unimon показывает их на шкале и в панели меток,
+    // агент MCP читает вместе с метками человека (и не правит host-метки).
+    // — контекст текущего файла часа (пуст path — захват не пишется):
+    struct UmrecMarksCtx {
+        QString path;              // файл часа .umrec
+        UmrecMarkStore store;       // метки и note этого файла
+        bool noteWritten = false;  // описание вписано при открытии
+    };
+    void umrecAddMark(const QString &text, const QString &signal = QString());
+    void umrecSetNote(const QString &note);
+    // Для автотестов: доступ к хранилищу меток текущего файла часа.
+    const UmrecMarkStore *umrecMarksForTest() const
+    { return m_umrecMarks ? &m_umrecMarks->store : nullptr; }
+    bool isRecording() const { return m_writer.isActive(); }
+    QString currentArchiveFile() const { return m_writer.currentFilePath(); }
+    void recordNetEvent(quint8 event, quint16 param);
+
+    // --- воспроизведение -----------------------------------------------------
+    PlaybackDriver *playback() { return &m_playback; }
+    void applyArchived(const utr::UtrData &d, quint64 wallMs);
+
+    // Сводная статистика
+    struct Stats {
+        quint64 datagrams = 0, badLines = 0;
+        double  dgPerSec = 0, linesPerSec = 0;
+        int     activeUtrs = 0;
+    };
+    Stats stats() const { return m_stats; }
+    void setNetStats(quint64 datagrams, quint64 badLines, double dgPerSec, double linesPerSec);
+
+signals:
+    void utrChanged(int module);
+    void utrLost(int module);        // данные перестали приходить (TTL)
+    void utrRestored(int module);    // данные возобновились
+    void schemeChanged();
+    // Отображаемое состояние сброшено (открыт файл архива): все УТР,
+    // которых нет в архиве, обязаны показывать «НЕТ ДАННЫХ» (magenta).
+    // Представления (мнемосхема, панели) перечитывают состояние целиком.
+    void displayReset();
+    void statsChanged();
+    void eventMessage(const QString &msg);        // живой журнал (всегда)
+    void archiveEventMessage(const QString &msg); // журнал архива (воспроизведение)
+
+private slots:
+    void onTick();
+    // Отложенная отрисовка живых данных: сигнал utrChanged для модулей,
+    // получивших данные с последней отсылки. Реальные УТР шлют КАЖДУЮ строку
+    // телеметрии отдельным дейтаграммом (при изменениях — до сотни в
+    // секунду на модуль); перерисовывать мнемосхему и панель диагностики
+    // на каждый дейтаграмм — перегруз GUI-потока и «фризы» при
+    // перемещении по схеме. Коалесценция ограничивает частоту обновлений
+    // ≈12 Гц на модуль (для глаза мгновенно). Архивный путь (applyArchived,
+    // перемотки) сигналит напрямую — на нём завязаны автотесты.
+    void flushLiveDirty();
+
+private:
+    void markLiveDirty(int module);
+    // Привязка хранилища меток к текущему файлу часа .umrec (ротация),
+    // закрытие контекста и момент на оси файла для меток
+    void umrecSyncMarksToFile();
+    void umrecCloseMarks();
+    qint64 umrecMarkAxisUs();
+    SchemeConfig m_scheme;
+    SchemeSettings m_settings;
+    QMap<int, utr::UtrData> m_utrs;       // отображаемое состояние
+    QMap<int, bool> m_alive;
+    bool m_playbackQuiet = false;  // Раунд 49 (П1): тихий прогон (seek)
+    // Раунд 54 (П5): подавление записи архива на время прогона
+    // .umrec (seek/open): датаграммы файла прогоняются через
+    // applyLiveBatch и НЕ должны дублироваться в .utar — синхронная
+    // дисковая запись 100+ тысяч записей замораживала окно на клике
+    // ползунка (замечание оператора; на .utrar прогона нет — там
+    // снимки, потому зависания не было заметно)
+    bool m_umrecRunSuppressWrite = false;
+    // Живое состояние — накапливается всегда, даже во время
+    // воспроизведения архива: из него ведётся непрерывная запись
+    // и основной журнал событий.
+    QMap<int, utr::UtrData> m_liveUtrs;
+    QMap<int, bool> m_liveAlive;
+    QTimer m_tick;
+    // Коалесценция обновлений живых данных (см. flushLiveDirty)
+    QTimer m_liveFlush;
+    QSet<int> m_liveDirty;
+    QString m_archiveRoot;
+    ArchiveWriter m_writer;
+    // Захват сырого потока в .umrec (формат unimon, взаимно совместим)
+    UmrecWriter m_umrec;
+    // Метки захвата .umrec текущего файла часа (см. umrecAddMark):
+    // открывается/закрывается вместе с ним при часовой ротации ensureOpen
+    QScopedPointer<UmrecMarksCtx> m_umrecMarks;
+    QElapsedTimer m_monoUs;              // монотонные часы для меток .umrec
+    QHash<int, QByteArray> m_lastSchemaMsg; // последняя собранная схема источника
+    PlaybackDriver m_playback;
+    Stats m_stats;
+    friend class PlaybackDriver;
+};
