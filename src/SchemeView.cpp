@@ -1913,10 +1913,14 @@ void SchemeView::updatePeregonHeader()
         setBox(m_hdrDirBox, m_hdrDirText, QStringLiteral("не определено"),
                Theme::Muted, Theme::TextDark, dirTip);
 
-    // Контроль: хотя бы один УТР передаёт по К/ОК
+    // Контроль: напряжение по К/ОК выдаёт хотя бы одна СТАНЦИЯ.
+    // Промежуточные точки не учитываются: они ретранслируют К/ОК и
+    // продолжают «формировать», даже когда цепь контроля разорвана.
     QStringList tx;
     bool anyAlive = false;
-    for (const SchemeObject &o : sc.objects)
+    for (const SchemeObject &o : sc.objects) {
+        if (o.type != SchemeObject::Station)
+            continue;
         for (const UtrDesc &u : o.utrs) {
             const utr::UtrData d = m_state->utr(u.module);
             if (!m_state->isAlive(d))
@@ -1926,10 +1930,11 @@ void SchemeView::updatePeregonHeader()
             if (st >= 7 && st <= 12)
                 tx << QStringLiteral("УТР %1 (%2)").arg(u.module).arg(o.name);
         }
+    }
     if (!anyAlive)
         setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("—"),
                Theme::Muted, Theme::TextDark,
-               QStringLiteral("Контроль перегона: нет данных от УТР"));
+               QStringLiteral("Контроль перегона: нет данных от УТР станций"));
     else if (!tx.isEmpty())
         setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("ЕСТЬ"),
                Theme::Ok, QColor(Qt::white),
@@ -1938,7 +1943,7 @@ void SchemeView::updatePeregonHeader()
     else
         setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("НЕТ"),
                Theme::Err, QColor(Qt::white),
-               QStringLiteral("Контроль перегона: ни один УТР не выдаёт "
+               QStringLiteral("Контроль перегона: ни одна станция не выдаёт "
                               "напряжение по К/ОК"));
 }
 
