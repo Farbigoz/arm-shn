@@ -1573,7 +1573,9 @@ void MainWindow::updateStatusBar()
         lamp->setActive(m_state->isRecording());
     m_recLbl->setText(m_state->isRecording()
         ? QStringLiteral("запись: %1").arg(m_state->currentArchiveFile())
-        : QStringLiteral("запись остановлена"));
+        : !m_state->recordingFault().isEmpty()
+              ? QStringLiteral("ЗАПИСЬ НЕ ИДЁТ: %1").arg(m_state->recordingFault())
+              : QStringLiteral("запись остановлена"));
 }
 
 QImage MainWindow::renderSchemeToImage(const QSize &size)
@@ -1650,6 +1652,9 @@ void MainWindow::updateStatusBanner()
         errors << QStringLiteral("ОШИБКА КОНФИГУРАЦИИ: ") + e.toHtmlEscaped();
     if (m_relay->deviceMissing())
         errors << QStringLiteral("Реле MP709 недоступно — сигнализация не работает");
+    if (!m_state->recordingFault().isEmpty())
+        errors << QStringLiteral("Запись архива не идёт: ")
+                      + m_state->recordingFault().toHtmlEscaped();
     if (m_relay->noScheme())
         errors << QStringLiteral("Схема перегона не загружена — контроль невозможен");
     for (const fiber::Link &l : m_relay->lastFiber().links) {

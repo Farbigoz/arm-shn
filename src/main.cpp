@@ -34,6 +34,15 @@
 #include <QObject>
 #include <QTimer>
 #include <QVector>
+#include <QSocketNotifier>
+
+#include <functional>
+#ifdef Q_OS_UNIX
+#include <csignal>
+#include <cstring>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -128,6 +137,42 @@ void applyStyle(QApplication &app, bool light)
 }
 
 } // namespace
+
+#ifdef Q_OS_UNIX
+// Сигналы остановки → цикл событий Qt (self-pipe: в обработчике сигнала
+// можно только write(); дальше QSocketNotifier в GUI-потоке)
+static int s_sigFd[2] = {-1, -1};
+static void onQuitSignal(int)
+{
+    const char c = 1;
+    if (::write(s_sigFd[0], &c, 1) < 0) {
+        // буфер полон — сигнал уже ждёт обработки
+    }
+}
+static void installQuitSignals(std::function<void()> onQuit)
+{
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, s_sigFd) != 0)
+        return;
+    auto *sn = new QSocketNotifier(s_sigFd[1], QSocketNotifier::Read,
+                                   QCoreApplication::instance());
+    QObject::connect(sn, &QSocketNotifier::activated, sn, [sn, onQuit]() {
+        char c;
+        if (::read(s_sigFd[1], &c, 1) < 0) {}
+        sn->setEnabled(false);   // один раз
+        onQuit();
+    });
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onQuitSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+}
+#else
+static void installQuitSignals(std::function<void()>) {}
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -233,6 +278,15 @@ int main(int argc, char *argv[])
 
     MainWindow w(parser.isSet(configOpt)
                  ? parser.value(configOpt) : QString());
+
+    // systemctl stop/restart (SIGTERM), Ctrl+C (SIGINT), SIGHUP: штатное
+    // закрытие — как закрытие окна (архив дописывается с индексом, сеть
+    // закрывается, реле выключается в деструкторе)
+    installQuitSignals([&w, &app]() {
+        qInfo("Получен сигнал остановки — штатное завершение");
+        w.close();
+        app.quit();
+    });
 
     // «Скрыть подключение» ключом командной строки (для снимков)
     if (parser.isSet(hideBlocksOpt))

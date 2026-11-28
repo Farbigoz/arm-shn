@@ -17,6 +17,8 @@
 QStringList AppConfig::candidatePaths()
 {
     QStringList paths;
+    // Конфиг объекта (вне репозитория, см. scripts/update.sh)
+    paths << QDir::homePath() + QStringLiteral("/.config/arm-shn/arm-shn.json");
     const QString exeDir = QCoreApplication::applicationDirPath();
     paths << exeDir + QStringLiteral("/arm-shn.json")
           << exeDir + QStringLiteral("/config/arm-shn.json");

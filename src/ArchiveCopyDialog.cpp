@@ -1,4 +1,8 @@
 #include "ArchiveCopyDialog.h"
+
+#include <QEventLoop>
+
+#include <QThread>
 #include "Theme.h"
 
 #include <QCalendarWidget>
@@ -12,6 +16,7 @@
 #include <QDateTimeEdit>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
 #include <QFileInfoList>
 #include <QGridLayout>
@@ -427,6 +432,46 @@ QString ArchiveCopyDialog::currentTargetDir() const
     return v.toString();   // пустой — «не найдено»
 }
 
+// Копирование файла блоками во временный «.part» и переименование:
+// оборванное копирование не оставляет на носителе файл «как целый»
+static bool copyFileChunked(const QString &src, const QString &dst)
+{
+    QFile in(src);
+    if (!in.open(QIODevice::ReadOnly))
+        return false;
+    const QString tmp = dst + QStringLiteral(".part");
+    QFile::remove(tmp);
+    QFile out(tmp);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    QByteArray buf;
+    while (!in.atEnd()) {
+        buf = in.read(1 << 20);
+        if (buf.isEmpty() && in.error() != QFileDevice::NoError)
+            break;
+        if (out.write(buf) != buf.size()) {
+            out.close();
+            QFile::remove(tmp);
+            return false;
+        }
+    }
+    const bool ok = in.error() == QFileDevice::NoError && out.flush();
+    out.close();
+    if (!ok) {
+        QFile::remove(tmp);
+        return false;
+    }
+    QFile::remove(dst);
+    return QFile::rename(tmp, dst);
+}
+
+void ArchiveCopyDialog::reject()
+{
+    if (m_copying)
+        return;   // идёт копирование — дождаться конца
+    QDialog::reject();
+}
+
 void ArchiveCopyDialog::runCopy()
 {
     const QString target = currentTargetDir();
@@ -475,28 +520,46 @@ void ArchiveCopyDialog::runCopy()
         .arg(to.toString(QStringLiteral("dd.MM.yyyy hh:mm")))
         .arg(items.size()));
 
-    for (int i = 0; i < items.size(); ++i) {
-        const CopyItem &it = items[i];
-        const QString dst = QDir(exportRoot).filePath(it.relPath);
-        QDir().mkpath(QFileInfo(dst).absolutePath());
-
-        // Уже скопированный тем же именем и размером — не трогаем
-        // (повторное копирование одного периода не перезаписывает)
-        const QFileInfo di(dst);
-        if (di.exists() && di.size() == it.size) {
-            ++skipped;
-        } else if (QFile::copy(it.srcPath, dst)) {
-            ++copied;
-        } else {
-            errors << QStringLiteral("%1").arg(it.srcPath);
+    // Копирование — в ФОНОВОМ потоке: файлы частей до 1 ГБ на медленную
+    // флешку копируются минутами, а GUI-поток в это время обслуживает
+    // приём телеметрии, запись архива и реле. Здесь — локальный цикл
+    // событий до конца копирования (диалог закрыть нельзя, см. reject)
+    m_copying = true;
+    m_copyBtn->setEnabled(false);
+    QThread *worker = QThread::create([this, items, exportRoot, &copied,
+                                       &skipped, &errors, &doneBytes]() {
+        for (int i = 0; i < items.size(); ++i) {
+            const CopyItem &it = items[i];
+            const QString dst = QDir(exportRoot).filePath(it.relPath);
+            QDir().mkpath(QFileInfo(dst).absolutePath());
+            // Уже скопированный тем же именем и размером — не трогаем.
+            // Другой размер (часть, которая ещё писалась при прошлом
+            // копировании) — перезаписываем
+            const QFileInfo di(dst);
+            if (di.exists() && di.size() == it.size) {
+                ++skipped;
+            } else if (copyFileChunked(it.srcPath, dst)) {
+                ++copied;
+            } else {
+                errors << it.srcPath;
+            }
+            doneBytes += it.size;
+            QMetaObject::invokeMethod(this, [this, i, n = items.size()]() {
+                m_bar->setValue(int(100.0 * (i + 1) / n));
+                m_progress->setText(QStringLiteral("Скопировано %1 из %2 файлов…")
+                                    .arg(i + 1).arg(n));
+            }, Qt::QueuedConnection);
         }
-
-        doneBytes += it.size;
-        m_bar->setValue(int(100.0 * (i + 1) / items.size()));
-        m_progress->setText(QStringLiteral("Скопировано %1 из %2 файлов…")
-                            .arg(i + 1).arg(items.size()));
-        QCoreApplication::processEvents();
-    }
+    });
+    QEventLoop loop;
+    connect(worker, &QThread::finished, &loop, &QEventLoop::quit);
+    worker->start();
+    loop.exec();
+    worker->wait();
+    delete worker;
+    QCoreApplication::processEvents();   // последние строки прогресса
+    m_copying = false;
+    m_copyBtn->setEnabled(true);
 
     const QString done = QStringLiteral(
         "Копирование архива на %1 (период %2 — %3) завершено: "

@@ -164,7 +164,12 @@ public:
         m_marksForTest.load(UmrecMarkStore::markFileFor(m_recorder.currentPart()));
         return &m_marksForTest;
     }
-    bool isRecording() const { return m_recording; }
+    // Запись идёт на самом деле (включена и библиотека пишет)
+    bool isRecording() const { return m_recording && m_recorder.isActive(); }
+    // Запись включена, но не идёт: причина (пусто — всё в порядке).
+    // АРМ повторяет запуск записи раз в kRecordRetryMs
+    QString recordingFault() const { return m_recordFault; }
+    static constexpr int kRecordRetryMs = 60000;
     QString currentArchiveFile() const
     { return m_recorder.isActive() ? m_recorder.currentPart()
                                    : m_writer.currentFilePath(); }
@@ -241,7 +246,12 @@ private:
     ArchiveWriter m_writer;              // прежний архив .utrar (legacyUtrar)
     ArchiveRecorder m_recorder;          // архив unimon (UMREC2, папка частей)
     mutable UmrecMarkStore m_marksForTest;
-    bool   m_recording = false;
+    bool   m_recording = false;      // запись ВКЛЮЧЕНА (намерение)
+    QString m_recordFault;           // включена, но не идёт — почему
+    QTimer m_recordRetry;            // повтор запуска записи
+    bool startRecorder(QString *error);
+    void onRecorderFailed(const QString &error);
+    void retryRecording();
     bool   m_legacyUtrar = false;
     qint64 m_archiveMaxBytes = 15LL << 30;
     int    m_archiveMaxDays = 0;

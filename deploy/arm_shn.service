@@ -9,9 +9,13 @@ WorkingDirectory=/home/user/arm-shn/build
 # запуске: после пересборки бинарника cap_net_raw теряется.
 # Правило sudo без пароля: /etc/sudoers.d/arm-shn
 ExecStartPre=-/usr/bin/sudo -n /usr/sbin/setcap cap_net_raw+ep /home/user/arm-shn/build/arm_shn
-ExecStart=/home/user/arm-shn/build/arm_shn --config /home/user/arm-shn/config/arm-shn.json
+# Конфиг объекта — вне репозитория (создаёт scripts/update.sh из образца
+# config/arm-shn.json при первом запуске)
+ExecStart=/home/user/arm-shn/build/arm_shn --config /home/user/.config/arm-shn/arm-shn.json
 Restart=always
 RestartSec=5
+# Остановка: SIGTERM — АРМ дописывает архив и выключает реле
+TimeoutStopSec=15
 Environment=DISPLAY=:0
 
 [Install]

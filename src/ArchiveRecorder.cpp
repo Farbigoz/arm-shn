@@ -50,9 +50,11 @@ ArchiveRecorder::ArchiveRecorder(QObject *parent)
     });
     connect(m_folder.get(), &um::ArchiveFolder::stateChanged, this,
             [this](bool recording, const QString &path, const QString &error) {
-        if (!recording && !error.isEmpty())
+        if (!recording && !error.isEmpty()) {
             emit message(QStringLiteral("Архив: запись остановлена (%1): %2")
                          .arg(path, error));
+            emit failed(error);
+        }
     });
 }
 

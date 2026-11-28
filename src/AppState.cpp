@@ -27,6 +27,10 @@ AppState::AppState(QObject *parent)
     // Сообщения архива (часть начата/удалена, мало места) — в журнал
     connect(&m_recorder, &ArchiveRecorder::message,
             this, &AppState::eventMessage);
+    connect(&m_recorder, &ArchiveRecorder::failed,
+            this, &AppState::onRecorderFailed);
+    m_recordRetry.setInterval(kRecordRetryMs);
+    connect(&m_recordRetry, &QTimer::timeout, this, &AppState::retryRecording);
 }
 
 void AppState::setScheme(const SchemeConfig &cfg)
@@ -465,6 +469,29 @@ QString AppState::unimonArchiveFolder() const
                                    : m_archiveRoot + QStringLiteral("/unimon");
 }
 
+bool AppState::startRecorder(QString *error)
+{
+    ArchiveRecorder::Options o;
+    o.folder = unimonArchiveFolder();
+    o.maxBytes = m_archiveMaxBytes;
+    o.maxDays = m_archiveMaxDays;
+    o.minFreeBytes = m_archiveMinFree;
+    o.warnFreeBytes = m_archiveMinFree + (3LL << 30);
+    if (!m_recorder.start(o, error))
+        return false;
+    m_recorder.setNote(QStringLiteral("АРМ-ШН: захват телеметрии УТР, "
+                                      "перегон «%1»").arg(m_scheme.name));
+    m_recorder.addMark(QStringLiteral("начало захвата"));
+    emit eventMessage(QStringLiteral(
+        "Начата запись архива (формат unimon): %1 — предел %2 ГБ%3")
+        .arg(o.folder)
+        .arg(double(o.maxBytes) / double(1LL << 30), 0, 'f', 1)
+        .arg(o.maxDays > 0
+             ? QStringLiteral(", хранение %1 сут.").arg(o.maxDays)
+             : QString()));
+    return true;
+}
+
 void AppState::setRecording(bool on)
 {
     if (on == m_recording)
@@ -475,31 +502,13 @@ void AppState::setRecording(bool on)
                 "Запись не включена: не задан каталог архива"));
             return;
         }
-        // Архив unimon: папка частей UMREC2 с кольцом и сторожем места
-        ArchiveRecorder::Options o;
-        o.folder = unimonArchiveFolder();
-        o.maxBytes = m_archiveMaxBytes;
-        o.maxDays = m_archiveMaxDays;
-        o.minFreeBytes = m_archiveMinFree;
-        o.warnFreeBytes = m_archiveMinFree + (3LL << 30);
-        QString err;
-        if (!m_recorder.start(o, &err)) {
-            emit eventMessage(QStringLiteral(
-                "Не удалось начать запись архива в %1: %2")
-                .arg(o.folder, err));
-            return;
-        }
         m_recording = true;
-        m_recorder.setNote(QStringLiteral("АРМ-ШН: захват телеметрии УТР, "
-                                          "перегон «%1»").arg(m_scheme.name));
-        m_recorder.addMark(QStringLiteral("начало захвата"));
-        emit eventMessage(QStringLiteral(
-            "Начата запись архива (формат unimon): %1 — предел %2 ГБ%3")
-            .arg(o.folder)
-            .arg(double(o.maxBytes) / double(1LL << 30), 0, 'f', 1)
-            .arg(o.maxDays > 0
-                 ? QStringLiteral(", хранение %1 сут.").arg(o.maxDays)
-                 : QString()));
+        QString err;
+        if (!startRecorder(&err)) {
+            // Включена, но не идёт: видно в строке состояния, повтор
+            onRecorderFailed(QStringLiteral("не удалось начать запись в %1: %2")
+                                 .arg(unimonArchiveFolder(), err));
+        }
         // Прежний архив .utrar — только по настройке (archive.legacy_utrar)
         if (m_legacyUtrar) {
             if (m_writer.start(m_archiveRoot, m_scheme.name)) {
@@ -514,12 +523,44 @@ void AppState::setRecording(bool on)
         }
     } else {
         const QString part = m_recorder.currentPart();
+        m_recording = false;
+        m_recordRetry.stop();
+        m_recordFault.clear();
         m_recorder.stop();
         if (m_writer.isActive())
             m_writer.stop();
-        m_recording = false;
         emit eventMessage(QStringLiteral("Запись архива остановлена: %1")
                           .arg(part));
+    }
+}
+
+void AppState::onRecorderFailed(const QString &error)
+{
+    if (!m_recording)
+        return;
+    m_recordFault = error;
+    emit eventMessage(QStringLiteral(
+        "ЗАПИСЬ АРХИВА НЕ ИДЁТ: %1 — повтор каждые %2 с")
+        .arg(error).arg(kRecordRetryMs / 1000));
+    if (!m_recordRetry.isActive())
+        m_recordRetry.start();
+}
+
+void AppState::retryRecording()
+{
+    if (!m_recording || m_recorder.isActive()) {
+        m_recordRetry.stop();
+        if (m_recorder.isActive())
+            m_recordFault.clear();
+        return;
+    }
+    QString err;
+    if (startRecorder(&err)) {
+        m_recordRetry.stop();
+        m_recordFault.clear();
+        emit eventMessage(QStringLiteral("Запись архива возобновлена"));
+    } else if (!err.isEmpty()) {
+        m_recordFault = err;
     }
 }
 
