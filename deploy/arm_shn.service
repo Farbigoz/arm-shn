@@ -1,0 +1,18 @@
+[Unit]
+Description=ARM SHN Application
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/arm-shn/build
+# Право на сырой сокет (приём туннеля УТР, EtherType 0x892F) — при каждом
+# запуске: после пересборки бинарника cap_net_raw теряется.
+# Правило sudo без пароля: /etc/sudoers.d/arm-shn
+ExecStartPre=-/usr/bin/sudo -n /usr/sbin/setcap cap_net_raw+ep /home/user/arm-shn/build/arm_shn
+ExecStart=/home/user/arm-shn/build/arm_shn --config /home/user/arm-shn/config/arm-shn.json
+Restart=always
+RestartSec=5
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=default.target
