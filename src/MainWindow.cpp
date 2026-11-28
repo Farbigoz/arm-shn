@@ -5,6 +5,7 @@
 #include "JournalLog.h"
 #include "LegendWindow.h"
 #include "PlaybackPanel.h"
+#include "Version.h"
 #include "RelayController.h"   // v1.0.6: USB-реле MP709 (сигнализация ошибок)
 #include "SchemeView.h"
 #include "Theme.h"
@@ -245,6 +246,7 @@ MainWindow::MainWindow(const QString &configPath, QWidget *parent)
     // Каталог файлов журнала — до первых записей (чтобы и строки старта
     // попали в файл дня)
     m_journal.setFolder(journalFolderDefault());
+    appendLog(QStringLiteral("АРМ-ШН версия %1").arg(armShnVersionFull()));
     for (const QString &w : m_appCfg.warnings)
         appendLog(w);
     appendLog(m_appCfg.summary());
@@ -363,7 +365,7 @@ MainWindow::MainWindow(const QString &configPath, QWidget *parent)
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("АРМ-ШН — мониторинг УТР (ЧКАБ)"));
+    setWindowTitle(QStringLiteral("АРМ-ШН %1 — мониторинг УТР (ЧКАБ)").arg(armShnVersion()));
     resize(1500, 900);
 
     // Схема в центре
@@ -903,7 +905,8 @@ void MainWindow::applyConfigToSettings()
     for (const AppConfig::UtrNet &u : m_appCfg.utrIps)
         st.utrIps[u.module] = u.ip;
     // Имя схемы — в заголовок окна
-    setWindowTitle(QStringLiteral("АРМ-ШН — %1").arg(m_state->scheme().name));
+    setWindowTitle(QStringLiteral("АРМ-ШН %1 — %2")
+                       .arg(armShnVersionFull(), m_state->scheme().name));
     if (m_view)
         m_view->refreshAll();
 }

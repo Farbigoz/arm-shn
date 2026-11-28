@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(arm_shn
-    VERSION 1.0.6
+    VERSION 1.1.0
     DESCRIPTION "АРМ-ШН: рабочее место электромеханика СЦБ для мониторинга устройств УТР на перегоне с ЧКАБ"
     LANGUAGES CXX)
 
@@ -52,6 +52,7 @@ add_subdirectory(third_party/mp709 EXCLUDE_FROM_ALL)
 
 set(ARM_SHN_SOURCES
     src/main.cpp
+    src/Version.h
     src/Theme.h
     src/TelemetryTypes.h
     src/RelayController.h
@@ -106,6 +107,20 @@ set(ARM_SHN_SOURCES
 add_executable(arm_shn WIN32
     ${ARM_SHN_SOURCES}
 )
+
+# Версия в программе: arm_shn_version.h (версия + коммит git) обновляется
+# при каждой сборке — в заголовке окна и журнале видно, что собрано
+set(ARM_SHN_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_custom_target(arm_shn_version
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUT=${ARM_SHN_GEN_DIR}/arm_shn_version.h
+            -DVERSION=${PROJECT_VERSION}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake
+    BYPRODUCTS ${ARM_SHN_GEN_DIR}/arm_shn_version.h
+    COMMENT "Версия АРМ-ШН"
+    VERBATIM)
+add_dependencies(arm_shn arm_shn_version)
+target_include_directories(arm_shn PRIVATE ${ARM_SHN_GEN_DIR})
 
 target_link_libraries(arm_shn PRIVATE
     Qt${QT_VERSION_MAJOR}::Core

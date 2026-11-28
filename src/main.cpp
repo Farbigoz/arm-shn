@@ -21,6 +21,8 @@
 #include "Theme.h"
 
 #include <QApplication>
+
+#include "Version.h"
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDateTime>
@@ -132,7 +134,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("UTR-ChKAB"));
     QApplication::setApplicationName(QStringLiteral("ARM-SHN"));
-    QApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QApplication::setApplicationVersion(armShnVersionFull());
 
     // Путь конфигурационного файла (для выбора темы до создания окна)
     QCommandLineParser preParser;
