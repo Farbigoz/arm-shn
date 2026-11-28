@@ -258,6 +258,29 @@ int main(int argc, char **argv)
               !relay.deviceMissing());
     }
 
+    // ===== 5. Запись архива не началась — видно и повторяется =====
+    {
+        AppState state;
+        state.setScheme(cfg);
+        // Корень архива — обычный ФАЙЛ: папку в нём не создать
+        const QString notDir = writeFile(dir, "not-a-dir", "x");
+        state.setArchiveRoot(notDir);
+        state.setRecording(true);
+        check("5: запись не началась — isRecording() = false",
+              !state.isRecording());
+        check("5: причина видна (recordingFault)",
+              !state.recordingFault().isEmpty());
+        state.setRecording(false);
+        check("5: запись выключена — причина сброшена",
+              state.recordingFault().isEmpty());
+        // Нормальный каталог — запись идёт, причины нет
+        state.setArchiveRoot(dir.filePath(QStringLiteral("arch")));
+        state.setRecording(true);
+        check("5: рабочий каталог — запись идёт", state.isRecording());
+        check("5: рабочий каталог — причины нет", state.recordingFault().isEmpty());
+        state.setRecording(false);
+    }
+
     if (fails == 0) {
         printf("SAFETY: OK\n");
         return 0;
