@@ -159,9 +159,11 @@ void RelayController::onCheckTick()
 
     if (m_cfg.enabled && hasErrors != wasAlarm)
         emit stateChanged(hasErrors,
-                          hasErrors ? QStringLiteral("ошибки телеметрии — реле "
-                                                     "сигнализирует")
-                                    : QStringLiteral("ошибок нет — реле в покое"));
+                          hasErrors
+                              ? (m_cfg.blinkMs > 0
+                                     ? QStringLiteral("ошибки телеметрии — реле мигает")
+                                     : QStringLiteral("ошибки телеметрии — реле включено"))
+                              : QStringLiteral("ошибок нет — реле выключено"));
 }
 
 void RelayController::openRelay()

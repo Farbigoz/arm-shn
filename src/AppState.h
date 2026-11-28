@@ -193,6 +193,11 @@ private:
     // воспроизведения архива: из него ведётся непрерывная запись
     // и основной журнал событий.
     QMap<int, utr::UtrData> m_liveUtrs;
+    // Подтверждение обрыва ВОЛС по времени (FiberDiag.h): отображение и
+    // живой контроль (реле) — раздельно
+    static constexpr int kFiberConfirmMs = 2000;
+    mutable fiber::Confirm m_fiberConfirm;
+    mutable fiber::Confirm m_liveFiberConfirm;
     QMap<int, bool> m_liveAlive;
     QTimer m_tick;
     // Коалесценция обновлений живых данных (см. flushLiveDirty)

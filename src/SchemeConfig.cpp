@@ -184,6 +184,13 @@ bool SchemeConfig::parseJson(const QJsonObject &root, const QString &source,
     // Число рядов компоновки перегона: 0/отсутствует — автоматически;
     // 1 — в одну линию; 3 — в три ряда (порядок объектов сохраняется)
     s.rows = root.value(QStringLiteral("rows")).toInt(0);
+    {
+        const QJsonArray al = root.value(QStringLiteral("arm_link")).toArray();
+        if (al.size() == 2) {
+            s.armLinkA = al.at(0).toInt(0);
+            s.armLinkB = al.at(1).toInt(0);
+        }
+    }
     const QJsonArray jobjs = root.value(QStringLiteral("objects")).toArray();
     for (const QJsonValue &v : jobjs) {
         const QJsonObject jo = v.toObject();

@@ -76,14 +76,24 @@ QVector<int> AppState::ringModules() const
 
 fiber::Result AppState::fiberHealth() const
 {
-    return fiber::evaluate(ringModules(), m_utrs, nowMs(), ttlForMode());
+    const QVector<int> ring = ringModules();
+    const quint64 now = nowMs();
+    return m_fiberConfirm.apply(
+        fiber::evaluate(ring, m_utrs, now, ttlForMode(),
+                        fiber::armLinkIndex(ring, m_scheme.armLinkA,
+                                            m_scheme.armLinkB)),
+        now, kFiberConfirmMs);
 }
 
 fiber::Result AppState::liveFiberHealth() const
 {
-    return fiber::evaluate(ringModules(), m_liveUtrs,
-                           QDateTime::currentMSecsSinceEpoch(),
-                           m_settings.ttlMs);
+    const QVector<int> ring = ringModules();
+    const quint64 now = QDateTime::currentMSecsSinceEpoch();
+    return m_liveFiberConfirm.apply(
+        fiber::evaluate(ring, m_liveUtrs, now, m_settings.ttlMs,
+                        fiber::armLinkIndex(ring, m_scheme.armLinkA,
+                                            m_scheme.armLinkB)),
+        now, kFiberConfirmMs);
 }
 
 void AppState::applyLiveBatch(const TelemetryBatch &batch)

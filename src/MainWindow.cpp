@@ -185,9 +185,9 @@ MainWindow::MainWindow(const QString &configPath, QWidget *parent)
     m_relay = new RelayController(m_state, this);
     connect(m_relay, &RelayController::stateChanged,
             this, [this](bool on, const QString &reason) {
-        appendLog(QStringLiteral("Реле MP709 %1 (%2)")
-                  .arg(on ? QStringLiteral("ВКЛЮЧЕНО")
-                          : QStringLiteral("выключено"))
+        appendLog(QStringLiteral("Реле MP709: %1 (%2)")
+                  .arg(on ? QStringLiteral("ТРЕВОГА")
+                          : QStringLiteral("норма"))
                   .arg(reason));
     });
     connect(m_relay, &RelayController::diagMessage,
