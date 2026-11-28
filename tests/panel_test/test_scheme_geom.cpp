@@ -46,15 +46,15 @@ static void checkLegendInside(SchemeView &view, AppState &state,
 
     const QRectF sr = view.scene()->sceneRect();
     const QRectF lr = view.legendRect();
-    const bool inside = !lr.isNull()
-        && sr.left() <= lr.left() && lr.right() <= sr.right()
-        && sr.top() <= lr.top() && lr.bottom() <= sr.bottom();
+    // v1.2: легенда на схеме не рисуется (отдельное окно «Вид →
+    // Легенда обозначений…») — область легенды пуста
+    const bool inside = lr.isNull();
     printf("%-28s sceneRect [%.0f..%.0f x %.0f..%.0f], "
            "legend [%.0f..%.0f x %.0f..%.0f] — %s\n",
            tag, sr.left(), sr.right(), sr.top(), sr.bottom(),
            lr.left(), lr.right(), lr.top(), lr.bottom(),
-           inside ? "легенда В ГРАНИЦАХ" : "ЛЕГЕНДА ЗА ГРАНИЦАМИ!");
-    CHECK(inside, "легенда внутри sceneRect");
+           inside ? "легенды на схеме нет (окно)" : "ЛЕГЕНДА НА СХЕМЕ!");
+    CHECK(inside, "легенда — в отдельном окне, не на схеме");
 }
 
 // Крупный снимок элемента УТР с живыми данными (батарея у ПИТ, знаки

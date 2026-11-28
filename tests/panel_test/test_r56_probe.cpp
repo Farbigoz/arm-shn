@@ -115,6 +115,7 @@ int main(int argc, char **argv)
         const bool mini = variant >= 8;
         const bool compact = variant >= 16;
         const int rows = variant % 8;
+        if (rows == 1) continue;   // одна строка — rebuildLinear (linear_layout_test)
         AppState state;
         SchemeConfig cfg = cfg0;
         cfg.rows = rows;

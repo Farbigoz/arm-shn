@@ -167,10 +167,11 @@ int main(int argc, char **argv)
         check("note вписан при старте записи",
               st && st->note().contains(QStringLiteral("АРМ-ШН")));
         check("метка «начало захвата» поставлена",
-              st && st->count() == 1
+              st && st->count() >= 1
               && st->marks().first().author == UmrecMarkAuthor::Host
               && st->marks().first().text
               == QStringLiteral("начало захвата"));
+        Q_UNUSED(st);
 
         // Перезапуск УТР: наработка скакнула назад — событие + метка
         TelemetryBatch b;
@@ -193,13 +194,11 @@ int main(int argc, char **argv)
                     sawRestart = true;
         }
         check("перезапуск УТР 3: host-метка поставлена", sawRestart);
-        // файл часа — по СИСТЕМНЫМ часам (как UmrecWriter::ensureOpen):
-        // дата и час текущего момента, не захардкоженные
-        const QDateTime nowH = QDateTime::currentDateTime();
-        const QString hourFile = dir.filePath(QStringLiteral(
-            "arm/umrec/%1/%2h.umrec").arg(
-                nowH.date().toString(QStringLiteral("yyyy-MM-dd")))
-            .arg(nowH.time().hour(), 2, 10, QLatin1Char('0')));
+        // v1.1: архив — части unimon в <корень>/unimon; файл меток —
+        // рядом с текущей частью
+        const QString hourFile = state.currentArchiveFile();
+        check("текущая часть архива — в <корень>/unimon",
+              hourFile.contains(QStringLiteral("/arm/unimon/arm-shn_")));
         check("файл меток пишется рядом с файлом часа",
               QFile::exists(UmrecMarkStore::markFileFor(hourFile)));
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(arm_shn
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "АРМ-ШН: рабочее место электромеханика СЦБ для мониторинга устройств УТР на перегоне с ЧКАБ"
     LANGUAGES CXX)
 
@@ -146,6 +146,24 @@ if (NOT DEFINED ARM_SHN_DEFAULT_CONFIG_DIR)
 endif()
 target_compile_definitions(arm_shn PRIVATE
     ARM_SHN_DEFAULT_CONFIG_DIR="${ARM_SHN_DEFAULT_CONFIG_DIR}")
+
+# --- Автотесты (по умолчанию выключены) ------------------------------------
+option(ARM_SHN_BUILD_TESTS "Собирать автотесты tests/panel_test" OFF)
+if (ARM_SHN_BUILD_TESTS)
+    set(ARM_SHN_CORE_SOURCES ${ARM_SHN_SOURCES})
+    list(REMOVE_ITEM ARM_SHN_CORE_SOURCES src/main.cpp)
+    add_library(armshn_core STATIC ${ARM_SHN_CORE_SOURCES})
+    target_include_directories(armshn_core PUBLIC src ${ARM_SHN_GEN_DIR})
+    target_link_libraries(armshn_core PUBLIC
+        Qt${QT_VERSION_MAJOR}::Core Qt${QT_VERSION_MAJOR}::Gui
+        Qt${QT_VERSION_MAJOR}::Widgets Qt${QT_VERSION_MAJOR}::Network
+        mp709::mp709 unimon::io)
+    target_compile_definitions(armshn_core PUBLIC
+        ARM_SHN_DEFAULT_CONFIG_DIR="${ARM_SHN_DEFAULT_CONFIG_DIR}")
+    add_dependencies(armshn_core arm_shn_version)
+    enable_testing()
+    add_subdirectory(tests/panel_test)
+endif()
 
 # Проверка чтения файлов архива (UMREC1/UMREC2) кодом воспроизведения АРМ-ШН:
 #   cmake --build build --target umrec_check && build/umrec_check <файл.umrec>

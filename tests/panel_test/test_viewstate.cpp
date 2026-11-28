@@ -20,11 +20,13 @@ int main(int argc, char **argv)
     QSettings().clear();
 
     double zoom1 = 1.0, zoom2 = 1.0, zoomFit = 1.0, zoomRestored = 1.0;
+    double zoomStart = 1.0;
     {
         MainWindow w;
         w.show();
         app.processEvents();
         w.appState();   // схема загружена
+        zoomStart = w.view()->transform().m11();   // «по окну» (v1.2)
         // два шага приближения
         w.view()->zoomIn();
         w.view()->zoomIn();
@@ -64,7 +66,8 @@ int main(int argc, char **argv)
     qInfo("масштаб «По размеру»: %f, после перезапуска: %f — %s",
           zoomFit, zoomRestored, fitRestoredOk ? "восстановлен" : "ПОТЕРЯН");
 
-    const bool ok = zoomRestoredOk && fitRestoredOk && zoom1 > 1.0;
+    // приближение увеличило масштаб (старт — «по окну», а не 1.0)
+    const bool ok = zoomRestoredOk && fitRestoredOk && zoom1 > zoomStart * 1.3;
     printf(ok ? "VIEW STATE TEST: OK\n" : "VIEW STATE TEST: FAILED\n");
     return ok ? 0 : 1;
 }

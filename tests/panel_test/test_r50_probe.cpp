@@ -53,63 +53,27 @@ int main(int argc, char **argv)
               crosses == 0);
     }
 
-    // ===== П2: маппинг laneid — настраиваемый =====
-    {
-        // прямой маппинг: laneid 0 → порт ВОЛС 1 (индекс 0),
-        // laneid 1 → порт ВОЛС 2 (индекс 1).
-        // инвертированный (по умолчанию, прошивка v1.0.3): наоборот.
+    // ===== П2 (v1.1.0): lane хранится как есть, laneid_inverted устарел =====
+    // lane в теге HSR — порт УТР-отправителя (копия A/B); обрыв кольца
+    // определяется по расхождению копий у соседей (FiberDiag), нумерация
+    // lane значения не имеет — настройка laneid_inverted ни на что не влияет
+    for (bool inverted : { true, false }) {
         AppState state;
-        state.setScheme(cfg);
-        {
-            TelemetryBatch b;
-            TelemetryBatch::UdiagLine l;
-            l.module = 4;
-            l.chIdx = -1;
-            l.msgSeq = 1;
-            l.hsrLane = 1;               // laneid 1
-            b.lines.append(l);
-            state.applyLiveBatch(b);
-        }
-        // по умолчанию (инверсия): laneid 1 → порт ВОЛС 1 (индекс 0)
-        check("П2: умолчание — laneid 1 завёл порт ВОЛС 1 (инд. 0)",
-              state.utr(4).laneAliveMs[0] != 0
-              && state.utr(4).laneAliveMs[1] == 0);
-        // настраиваемый прямой маппинг: laneid 1 → порт ВОЛС 2
-        AppState state2;
-        {
-            SchemeConfig c2 = cfg;
-            c2.settings.laneidInverted = false;   // прямой
-            state2.setScheme(c2);
-        }
-        {
-            TelemetryBatch b;
-            TelemetryBatch::UdiagLine l;
-            l.module = 4;
-            l.chIdx = -1;
-            l.msgSeq = 1;
-            l.hsrLane = 1;               // laneid 1
-            b.lines.append(l);
-            state2.applyLiveBatch(b);
-        }
-        check("П2: laneid_inverted=false — laneid 1 завёл порт "
-              "ВОЛС 2 (инд. 1)",
-              state2.utr(4).laneAliveMs[1] != 0
-              && state2.utr(4).laneAliveMs[0] == 0);
-        // и laneid 0 → порт ВОЛС 1 при прямом маппинге
-        {
-            TelemetryBatch b;
-            TelemetryBatch::UdiagLine l;
-            l.module = 5;
-            l.chIdx = -1;
-            l.msgSeq = 2;
-            l.hsrLane = 0;
-            b.lines.append(l);
-            state2.applyLiveBatch(b);
-        }
-        check("П2: прямой маппинг — laneid 0 завёл порт ВОЛС 1 "
-              "(инд. 0)",
-              state2.utr(5).laneAliveMs[0] != 0
-              && state2.utr(5).laneAliveMs[1] == 0);
+        SchemeConfig c2 = cfg;
+        c2.settings.laneidInverted = inverted;
+        state.setScheme(c2);
+        TelemetryBatch b;
+        TelemetryBatch::UdiagLine l;
+        l.module = 4;
+        l.chIdx = -1;
+        l.msgSeq = 1;
+        l.hsrLane = 1;
+        b.lines.append(l);
+        state.applyLiveBatch(b);
+        check(inverted ? "П2: laneid_inverted=true — lane 1 → laneAliveMs[1]"
+                       : "П2: laneid_inverted=false — lane 1 → laneAliveMs[1]",
+              state.liveUtrs().value(4).laneAliveMs[1] != 0
+              && state.liveUtrs().value(4).laneAliveMs[0] == 0);
     }
 
     // ===== П3: легенда vs колонна АРМ (многорядная упрощенная) =====

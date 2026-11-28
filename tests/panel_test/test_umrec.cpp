@@ -20,7 +20,7 @@
 
 // Эталонная реализация unimon (v1.0.2): recorder.h/cpp скопированы в
 // tests/panel_test/unimon_ref/ и компилируются в этот тест напрямую.
-#include "io/recorder.h"
+#include "unimon/io/recorder.h"
 
 static int g_failed = 0;
 static void check(const char *what, bool ok)

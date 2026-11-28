@@ -106,6 +106,7 @@ int main(int argc, char **argv)
 
     // --- П1: полная мнемосхема, rows 0..7 ------------------------------
     for (int rows = 0; rows <= 7; ++rows) {
+        if (rows == 1) continue;   // одна строка — rebuildLinear (linear_layout_test)
         AppState state;
         SchemeConfig cfg = cfg0;
         cfg.rows = rows;
@@ -170,6 +171,7 @@ int main(int argc, char **argv)
     for (int variant = 0; variant < 16; ++variant) {
         const bool compact = variant >= 8;
         const int rows = variant % 8;
+        if (rows == 1) continue;   // одна строка — rebuildLinear (linear_layout_test)
         AppState state;
         SchemeConfig cfg = cfg0;
         cfg.rows = rows;

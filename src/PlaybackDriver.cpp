@@ -447,39 +447,7 @@ bool PlaybackDriver::openUmrec(const QString &path, QString *err)
     // (onReady/finishUmrecRun) — opened() с фактической длительностью
     startUmrecScan();
 
-    // Метки/note файла захвата (unimon v1.0.2, .umrec.marks.json):
-    // АРМ-ШН метки показывает в журнале архива (на шкалу своего
-    // воспроизведения они не наносятся). Уведомление о метках host
-    // подтверждает владельцу файла (АРМ-ШН), что его метки прочитаны
-    // из файла, который мог писаться и предыдущим запуском.
-    {
-        UmrecMarkStore marks;
-        if (marks.load(UmrecMarkStore::markFileFor(path))) {
-            int hostMarks = 0, userMarks = 0, agentMarks = 0;
-            for (const UmrecMark &mk : marks.marks()) {
-                switch (mk.author) {
-                case UmrecMarkAuthor::Host: ++hostMarks; break;
-                case UmrecMarkAuthor::Agent: ++agentMarks; break;
-                case UmrecMarkAuthor::User:  ++userMarks;  break;
-                }
-            }
-            if (!marks.isEmpty()) {
-                QStringList parts;
-                if (userMarks) parts << QStringLiteral("метки человека: %1")
-                                         .arg(userMarks);
-                if (hostMarks) parts << QStringLiteral("метки программы: %1")
-                                         .arg(hostMarks);
-                if (agentMarks) parts << QStringLiteral("метки агента: %1")
-                                         .arg(agentMarks);
-                emit m_state->archiveEventMessage(QStringLiteral(
-                    "Файл захвата: метки — %1")
-                    .arg(parts.join(QStringLiteral(", "))));
-                if (!marks.note().isEmpty())
-                    emit m_state->archiveEventMessage(QStringLiteral(
-                        "Описание захвата: %1").arg(marks.note()));
-            }
-        }
-    }
+    logCaptureMarks(path);
 
     // fileSwitched — сразу (режим не прерывался), как раньше
     if (advancing && path != prevPath)
@@ -570,6 +538,47 @@ void PlaybackDriver::onUmrecScanFailed(const QString &error)
     emit stopped();
 }
 
+// Метки/note файла захвата (.umrec.marks.json) — в журнал архива: при
+// фоновом (openUmrec) и синхронном (openUmrecSync) открытии
+void PlaybackDriver::logCaptureMarks(const QString &path)
+{
+    // Метки/note файла захвата (unimon v1.0.2, .umrec.marks.json):
+    // АРМ-ШН метки показывает в журнале архива (на шкалу своего
+    // воспроизведения они не наносятся). Уведомление о метках host
+    // подтверждает владельцу файла (АРМ-ШН), что его метки прочитаны
+    // из файла, который мог писаться и предыдущим запуском.
+    {
+        UmrecMarkStore marks;
+        if (marks.load(UmrecMarkStore::markFileFor(path))) {
+            int hostMarks = 0, userMarks = 0, agentMarks = 0;
+            for (const UmrecMark &mk : marks.marks()) {
+                switch (mk.author) {
+                case UmrecMarkAuthor::Host: ++hostMarks; break;
+                case UmrecMarkAuthor::Agent: ++agentMarks; break;
+                case UmrecMarkAuthor::User:  ++userMarks;  break;
+                }
+            }
+            if (!marks.isEmpty()) {
+                QStringList parts;
+                if (userMarks) parts << QStringLiteral("метки человека: %1")
+                                         .arg(userMarks);
+                if (hostMarks) parts << QStringLiteral("метки программы: %1")
+                                         .arg(hostMarks);
+                if (agentMarks) parts << QStringLiteral("метки агента: %1")
+                                         .arg(agentMarks);
+                emit m_state->archiveEventMessage(QStringLiteral(
+                    "Файл захвата: метки — %1")
+                    .arg(parts.join(QStringLiteral(", "))));
+                if (!marks.note().isEmpty())
+                    emit m_state->archiveEventMessage(QStringLiteral(
+                        "Описание захвата: %1").arg(marks.note()));
+            }
+        }
+    }
+
+}
+
+
 // Синхронное открытие .umrec (автотесты, маленькие файлы): прежний
 // блокирующий путь — один проход файла, прогон до первой позиции.
 bool PlaybackDriver::openUmrecSync(const QString &path, QString *err)
@@ -656,6 +665,7 @@ bool PlaybackDriver::openUmrecSync(const QString &path, QString *err)
     m_state->applyLiveAsArchived(m_virtualNow, false);
     m_state->rebaseAliveToDisplayed();
 
+    logCaptureMarks(path);
     emit opened(path, m_umrecMaxMs);
     emit positionChanged(m_virtualNow);
     if (advancing && path != prevPath)

@@ -134,9 +134,17 @@ public:
     };
     void umrecAddMark(const QString &text, const QString &signal = QString());
     void umrecSetNote(const QString &note);
-    // Для автотестов (прежний механизм меток; метки теперь пишет
-    // um::ArchiveWriter в файл меток текущей части)
-    const UmrecMarkStore *umrecMarksForTest() const { return nullptr; }
+    // Для автотестов: метки текущей части архива — читаются из её файла
+    // меток (<часть>.umrec.marks.json, пишет um::ArchiveWriter);
+    // nullptr — запись не идёт
+    const UmrecMarkStore *umrecMarksForTest() const
+    {
+        if (!m_recorder.isActive())
+            return nullptr;
+        m_marksForTest = UmrecMarkStore();
+        m_marksForTest.load(UmrecMarkStore::markFileFor(m_recorder.currentPart()));
+        return &m_marksForTest;
+    }
     bool isRecording() const { return m_recording; }
     QString currentArchiveFile() const
     { return m_recorder.isActive() ? m_recorder.currentPart()
@@ -212,6 +220,7 @@ private:
     QString m_archiveRoot;
     ArchiveWriter m_writer;              // прежний архив .utrar (legacyUtrar)
     ArchiveRecorder m_recorder;          // архив unimon (UMREC2, папка частей)
+    mutable UmrecMarkStore m_marksForTest;
     bool   m_recording = false;
     bool   m_legacyUtrar = false;
     qint64 m_archiveMaxBytes = 15LL << 30;

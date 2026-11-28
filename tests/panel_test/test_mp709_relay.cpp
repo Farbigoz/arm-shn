@@ -13,6 +13,7 @@
 //   H) антидребезг: повторные тики без смены состояния не «пишут»
 //      в реле (stateChanged не излучается повторно).
 #include <QApplication>
+#include <QTemporaryDir>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -20,6 +21,7 @@
 #include <cstdio>
 
 #include "AppState.h"
+#include "Umrec.h"
 #include "PlaybackDriver.h"
 #include "RelayController.h"
 #include "SchemeConfig.h"
@@ -92,8 +94,17 @@ int main(int argc, char **argv)
         cfg.mock = true;
         cfg.checkMs = 200;
         relay.applyConfig(cfg);
-        waitMs(600);            // 2-3 такта контроля
+        // v1.1: первые TTL мс после старта «нет данных» — не ошибка
+        // (данные ещё не успели прийти); TTL теста — 1000 мс
+        waitMs(1400);
         check("реле ВКЛ (нет данных)", relay.targetOn());
+        // v1.1: при ошибке реле МИГАЕТ (полупериод blinkMs, 500 мс)
+        bool sawOn = false, sawOff = false;
+        for (int i = 0; i < 14; ++i) {
+            waitMs(100);
+            (relay.outputOn() ? sawOn : sawOff) = true;
+        }
+        check("при ошибке реле мигает (ВКЛ и ВЫКЛ за 1.4 с)", sawOn && sawOff);
         check("stateChanged излучён (ВКЛ)", spy >= 1);
         check("диагностика называет УТР",
               diag.join(QLatin1Char(' '))
@@ -144,32 +155,22 @@ int main(int argc, char **argv)
             feedUtr(state, m, now);
         waitMs(600);
         check("реле ВЫКЛ до архива", !relay.targetOn());
-        // Открываем реальный .utar (каталог bench-small — аргумент
-        // теста): воспроизведение активно, живое зеркало продолжает
-        // контролироваться (живой приём не останавливается)
-        const QString benchRoot = argc > 1
-            ? QString::fromLocal8Bit(argv[1])
-            : QStringLiteral("/home/z/my-project/bench-small");
-        QString utarPath;
-        QDir bench(benchRoot);
-        const auto dirs = bench.entryList(
-            QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
-        for (const QString &d : dirs) {
-            const auto files = QDir(benchRoot + QLatin1Char('/') + d)
-                .entryList(QStringList() << QStringLiteral("*.utrar"),
-                           QDir::Files, QDir::Name);
-            if (!files.isEmpty()) {
-                utarPath = benchRoot + QLatin1Char('/') + d
-                           + QLatin1Char('/') + files.first();
-                break;
-            }
+        // Архив для воспроизведения — маленький захват .umrec во
+        // временном каталоге (прежде — внешний каталог bench-small)
+        QTemporaryDir tmp;
+        const QString umrecPath = tmp.filePath(QStringLiteral("t.umrec"));
+        {
+            UmrecWriter w;
+            w.start(umrecPath, 1000000);
+            w.writeDatagram(QByteArray(16, char(1)), 0x0AFA0001, 30000,
+                            12345, 1000000);
+            w.writeDatagram(QByteArray(16, char(2)), 0x0AFA0001, 30000,
+                            12345, 3000000);
+            w.stop();
         }
-        check("тестовый .utar найден", !utarPath.isEmpty());
         QString err;
-        if (!utarPath.isEmpty()) {
-            state.playback()->openSync(utarPath, &err);
-            check("архив открыт", state.playback()->isOpen());
-        }
+        state.playback()->openSync(umrecPath, &err);
+        check("архив открыт", state.playback()->isOpen());
         waitMs(2200);           // живой поток молчит → ошибка
         check("реле ВКЛ при открытом архиве (живой УТР пропал)",
               relay.targetOn());

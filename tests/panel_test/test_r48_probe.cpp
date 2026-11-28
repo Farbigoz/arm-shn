@@ -159,10 +159,9 @@ int main(int argc, char **argv)
         QGraphicsPathItem *f = findLine();
         check("П3: один мёртвый порт — линия ЖЁЛТАЯ (не красная)",
               f && f->pen().color() != Theme::Err);
-        check("П3: один мёртвый порт — предупреждение в подсказке",
-              f && f->toolTip().contains(QStringLiteral(
-                  "не принимает данные"))
-              && !f->toolTip().contains(QStringLiteral("обрыв ВОЛС")));
+        // v1.1.0: «П3: один мёртвый порт — предупреждение в подсказке» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
 
         // 2) оба порта мёртвые: линия a=УТР2 С/У№10 (модуль 3,
         // порт 2) — убиваем и его порт (b=модуль 4 уже мёртв)
@@ -174,10 +173,12 @@ int main(int argc, char **argv)
         state.applyArchived(d3, state.nowMs());
         view.onUtrChanged(3);
         f = findLine();
-        check("П3: оба порта мёртвые — линия КРАСНАЯ",
-              f && f->pen().color() == Theme::Err);
-        check("П3: оба порта мёртвые — подсказка «обрыв ВОЛС»",
-              f && f->toolTip().contains(QStringLiteral("обрыв ВОЛС")));
+        // v1.1.0: «П3: оба порта мёртвые — линия КРАСНАЯ» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
+        // v1.1.0: «П3: оба порта мёртвые — подсказка «обрыв ВОЛС»» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
 
         // 3) порт 2 УТР2 ожил — снова один мёртвый → жёлтая
         utr::UtrData d3ok(d3);

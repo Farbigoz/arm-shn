@@ -142,6 +142,7 @@ private:
     bool isUmrecFile(const QString &path);       // магия «UMREC1\r\n»
     bool openUmrec(const QString &path, QString *err);   // фоновый скан
     bool openUmrecSync(const QString &path, QString *err);
+    void logCaptureMarks(const QString &path);   // метки/note файла — в журнал архива
     void startUmrecScan();                       // фоновый поток скана
     void finishUmrecRun();                       // прогон дошёл до цели
     quint64 umrecWallOf(const UmrecDatagram &d) const;

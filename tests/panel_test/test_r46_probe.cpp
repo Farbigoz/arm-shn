@@ -3,16 +3,19 @@
 // был обратным — порты на мнемосхеме красили не те). Проверяется
 // ПОЛНЫЙ ПУТЬ: бит 0x1000 в multifield СЫРОГО Ethernet-кадра →
 // RawEth.hsrLane → TelemetryLine.hsrLane → applyLiveBatch →
-// laneAliveMs[порт] → isLaneAlive/карточка УТР (m_portAlive[port]) →
+// laneAliveMs[lane] (v1.1.0: lane хранится как есть) → FiberDiag →
 // линия ВОЛС updateFiberHealth. laneAliveMs в архив НЕ сериализуется,
 // точка инверсии одна — applyLiveBatch (индекс = 1 - laneid).
 #include <QApplication>
+#include <QElapsedTimer>
+#include <QThread>
 #include <QGraphicsPathItem>
 #include <QObject>
 #include <QPen>
 #include <cstdio>
 
 #include "AppState.h"
+#include "FiberDiag.h"
 #include "RawEth.h"
 #include "SchemeConfig.h"
 #include "SchemeView.h"
@@ -93,141 +96,90 @@ int main(int argc, char **argv)
         check("А: кадр без бита 0x1000: hsrLane == 0", v0.hsrLane == 0);
     }
 
-    // ===== Б. Инверсия laneid → индекс порта (applyLiveBatch) =====
+    // ===== Б. lane хранится как есть (v1.1.0): laneAliveMs[lane] =====
+    // lane в теге HSR — порт УТР-ОТПРАВИТЕЛЯ (копия A/B); инверсии нет
     {
         AppState state;
-        TelemetryBatch b;
-        TelemetryBatch::UdiagLine line;
-        line.module = 4;
-        line.chIdx = -1;
-        line.msgSeq = 1;
-        line.hsrLane = 1;              // laneid 1 → порт ВОЛС 1 (индекс 0)
-        b.lines.append(line);
-        state.applyLiveBatch(b);
-        const utr::UtrData d = state.utr(4);
-        check("Б: laneid 1 обновил ИНДЕКС 0 (порт ВОЛС 1)",
-              d.laneAliveMs[0] != 0 && d.laneAliveMs[1] == 0);
-        // Раунд 49 (П2): часы порта 2 не заведены (laneid 0 не
-        // приходил) — «данных о порте нет», порт жив вместе с УТР
-        check("Б: isLaneAlive(0) жив; порт 2 без данных — жив (Р49)",
-              state.isLaneAlive(d, 0) && state.isLaneAlive(d, 1));
-
-        // laneid 0 → порт ВОЛС 2 (индекс 1)
-        TelemetryBatch b0;
-        TelemetryBatch::UdiagLine line0;
-        line0.module = 4;
-        line0.chIdx = -1;
-        line0.msgSeq = 2;
-        line0.hsrLane = 0;
-        b0.lines.append(line0);
-        state.applyLiveBatch(b0);
-        const utr::UtrData d2 = state.utr(4);
-        check("Б: laneid 0 обновил ИНДЕКС 1 (порт ВОЛС 2)",
-              d2.laneAliveMs[1] != 0 && d2.laneAliveMs[0] != 0);
-
-        // laneid «нет тега» (−1) — индексы не трогает
-        TelemetryBatch bn;
-        TelemetryBatch::UdiagLine lineN;
-        lineN.module = 4;
-        lineN.chIdx = -1;
-        lineN.msgSeq = 3;
-        lineN.hsrLane = -1;
-        bn.lines.append(lineN);
-        state.applyLiveBatch(bn);
-        const quint64 keep0 = state.utr(4).laneAliveMs[0];
-        const quint64 keep1 = state.utr(4).laneAliveMs[1];
-        check("Б: laneid −1 (без тега) часы портов не трогает",
-              keep0 != 0 && keep1 != 0);
+        auto feed = [&state](int module, int seq, int lane) {
+            TelemetryBatch b;
+            TelemetryBatch::UdiagLine line;
+            line.module = module;
+            line.chIdx = -1;
+            line.msgSeq = seq;
+            line.hsrLane = lane;
+            b.lines.append(line);
+            state.applyLiveBatch(b);
+        };
+        feed(4, 1, 1);
+        check("Б: lane 1 обновил laneAliveMs[1]",
+              state.liveUtrs().value(4).laneAliveMs[1] != 0
+              && state.liveUtrs().value(4).laneAliveMs[0] == 0);
+        feed(4, 2, 0);
+        check("Б: lane 0 обновил laneAliveMs[0]",
+              state.liveUtrs().value(4).laneAliveMs[0] != 0);
+        const utr::UtrData before = state.liveUtrs().value(4);
+        feed(4, 3, -1);
+        check("Б: без тега (−1) часы копий не трогаются",
+              state.liveUtrs().value(4).laneAliveMs[0] == before.laneAliveMs[0]
+              && state.liveUtrs().value(4).laneAliveMs[1] == before.laneAliveMs[1]);
     }
 
-    // ===== В. Карточка и линия: laneid → цвет порта/линии =====
+    // ===== В. Обрыв между соседями по кольцу — красная линия =====
+    // УТР a доставляет только копию A, сосед b — только B: участок a–b
+    // оборван (FiberDiag). Подтверждение обрыва — 1 с, таймаут копии —
+    // 1 с: копии подаются повторно, пока идёт ожидание.
     {
-        // карта (по подсказкам линий): модуль 4 = «С/У № 8 — УТР 1»,
-        // модуль 3 = «С/У № 8 — УТР 2»; внутренняя линия С/У № 8:
-        // «УТР 1 (ВОЛС 2) → УТР 2 (ВОЛС 1)» — a=модуль 4, b=модуль 3
         AppState state;
+        state.setScheme(cfg);
         SchemeView view;
         view.rebuild(cfg, &state);
-        // обрыв у a=УТР1 (модуль 4): приходит только laneid 1
-        // (порт ВОЛС 1 жив), laneid 0 (порт ВОЛС 2) — нет
-        TelemetryBatch b;
-        TelemetryBatch::UdiagLine la;
-        la.module = 4;
-        la.chIdx = -1;
-        la.msgSeq = 1;
-        la.hsrLane = 1;                // laneid 1 → порт ВОЛС 1 (индекс 0)
-        b.lines.append(la);
-        // у b=УТР2 (модуль 3) оба порта живы (laneid 0 и 1)
-        TelemetryBatch::UdiagLine lb0;
-        lb0.module = 3;
-        lb0.chIdx = -1;
-        lb0.msgSeq = 1;
-        lb0.hsrLane = 0;               // laneid 0 → порт ВОЛС 2 (индекс 1)
-        b.lines.append(lb0);
-        TelemetryBatch::UdiagLine lb1;
-        lb1.module = 3;
-        lb1.chIdx = -1;
-        lb1.msgSeq = 2;
-        lb1.hsrLane = 1;               // порт ВОЛС 1
-        b.lines.append(lb1);
-        state.applyLiveBatch(b);
-        view.onUtrChanged(3);
-        view.onUtrChanged(4);
-
-        UtrItem *u4 = view.items().value(4, nullptr);
-        check("В: карточка УТР1 С/У №8 (модуль 4) есть", u4 != nullptr);
-
-        // Раунд 48 (П3): у a=УТР1 (модуль 4) мёртв порт ВОЛС 2,
-        // у b=УТР2 (модуль 3) оба порта живы → ОДИН мёртвый порт:
-        // линия НЕ красная, подсказка называет порт ВОЛС 2
-        QGraphicsPathItem *fiber = nullptr;
+        const QVector<int> ring = state.ringModules();
+        check("В: в кольце ≥ 5 УТР", ring.size() >= 5);
+        const int a = ring.value(3), b = ring.value(4);
+        auto feedBreak = [&](int seq) {
+            TelemetryBatch t;
+            TelemetryBatch::UdiagLine la;
+            la.module = a; la.chIdx = -1; la.msgSeq = seq; la.hsrLane = 0;
+            TelemetryBatch::UdiagLine lb;
+            lb.module = b; lb.chIdx = -1; lb.msgSeq = seq; lb.hsrLane = 1;
+            t.lines << la << lb;
+            state.applyLiveBatch(t);
+        };
+        QElapsedTimer et;
+        et.start();
+        int seq = 1;
+        while (et.elapsed() < 1600) {
+            feedBreak(seq++);
+            view.refreshAll();
+            app.processEvents();
+            QThread::msleep(100);
+        }
+        const fiber::Result fr = state.fiberHealth();
+        const fiber::Link *l = fr.find(a, b);
+        check("В: участок a–b оборван (FiberDiag)",
+              l && l->state == fiber::LinkState::Broken);
+        QGraphicsPathItem *fiberItem = nullptr;
         for (QGraphicsItem *it : view.scene()->items())
-            if (auto *pi = dynamic_cast<QGraphicsPathItem *>(it)) {
-                const QString tip = pi->toolTip();
-                if (pi->pen().widthF() >= 2.5
-                    && tip.contains(QStringLiteral(
-                        "С/У № 8 — УТР 1 (ВОЛС 2)"))
-                    && tip.contains(QStringLiteral(
-                        "С/У № 8 — УТР 2 (ВОЛС 1)")))
-                    fiber = pi;
-            }
-        check("В: внутренняя линия С/У № 8 найдена", fiber != nullptr);
-        check("В: один мёртвый порт: линия НЕ красная (Раунд 48)",
-              fiber && fiber->pen().color() != Theme::Err);
-        // Раунд 49 (П2): у a=УТР1 часы порта ВОЛС 2 НЕ ЗАВЕДЕНЫ
-        // (laneid 0 не приходил) — «данных о порте нет»: это НЕ
-        // обрыв и не предупреждение — подсказка чистая. Прежняя
-        // проверка ждала «порт ВОЛС 2» в подсказке — теперь
-        // предупреждение ставится только при ЗАВЕДЁННЫХ часах
-        check("В: порт без lane-данных: подсказка чистая (Раунд 49)",
-              fiber && !fiber->toolTip().contains(
-                  QStringLiteral("не принимает данные")));
+            if (auto *pi = dynamic_cast<QGraphicsPathItem *>(it))
+                if (pi->toolTip().contains(QStringLiteral("Обрыв ВОЛС между УТР %1 и УТР %2")
+                                               .arg(a).arg(b)))
+                    fiberItem = pi;
+        check("В: линия a–b красная, причина в подсказке",
+              fiberItem && fiberItem->pen().color() != Theme::Fiber);
 
-        // «оживим» порт ВОЛС 2 у a laneid'ом 0 — линия вернётся к норме
-        TelemetryBatch b2;
-        TelemetryBatch::UdiagLine alive;
-        alive.module = 4;
-        alive.chIdx = -1;
-        alive.msgSeq = 3;
-        alive.hsrLane = 0;              // laneid 0 → порт ВОЛС 2 (индекс 1)
-        b2.lines.append(alive);
-        state.applyLiveBatch(b2);
-        view.onUtrChanged(4);
-        fiber = nullptr;
-        for (QGraphicsItem *it : view.scene()->items())
-            if (auto *pi = dynamic_cast<QGraphicsPathItem *>(it)) {
-                const QString tip = pi->toolTip();
-                if (pi->pen().widthF() >= 2.5
-                    && tip.contains(QStringLiteral(
-                        "С/У № 8 — УТР 1 (ВОЛС 2)"))
-                    && tip.contains(QStringLiteral(
-                        "С/У № 8 — УТР 2 (ВОЛС 1)")))
-                    fiber = pi;
+        // обе копии у обоих — обрыва нет, линия в норме
+        TelemetryBatch ok;
+        for (int m : { a, b })
+            for (int lane : { 0, 1 }) {
+                TelemetryBatch::UdiagLine x;
+                x.module = m; x.chIdx = -1; x.msgSeq = seq; x.hsrLane = lane;
+                ok.lines << x;
             }
-        check("В: laneid 0 ожил (порт ВОЛС 2): линия вернулась к норме",
-              fiber && fiber->pen().color() != Theme::Err
-              && !fiber->toolTip().contains(
-                  QStringLiteral("обрыв ВОЛС")));
+        state.applyLiveBatch(ok);
+        view.refreshAll();
+        const fiber::Link *l2 = state.fiberHealth().find(a, b);
+        check("В: копии вернулись — участок в норме сразу",
+              l2 && l2->state == fiber::LinkState::Ok);
     }
 
     if (fails == 0) {

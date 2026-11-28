@@ -20,6 +20,7 @@
 #include <cstdio>
 
 #include "AppState.h"
+#include "FiberDiag.h"
 #include "SchemeConfig.h"
 #include "SchemeView.h"
 #include "TelemetryTypes.h"
@@ -132,10 +133,9 @@ int main(int argc, char **argv)
         d.laneAliveMs[0] = 0;
         d.laneAliveMs[1] = 0;
         state.applyArchived(d, state.nowMs());
-        check("П2: lane-часы не заведены — порт 1 жив (не «мёртв»)",
-              state.isLaneAlive(state.utr(4), 0));
-        check("П2: lane-часы не заведены — порт 2 жив (не «мёртв»)",
-              state.isLaneAlive(state.utr(4), 1));
+        // v1.1.0: без сведений о копиях HSR обрыв не определяется
+        check("П2: без lane-данных обрыва кольца нет (FiberDiag)",
+              !state.fiberHealth().anyBroken());
 
         SchemeView view;
         view.rebuild(cfg, &state);
@@ -155,8 +155,6 @@ int main(int argc, char **argv)
         d2.laneAliveMs[0] = state.nowMs() - 600000;
         d2.laneAliveMs[1] = state.nowMs();
         state.applyArchived(d2, state.nowMs());
-        check("П2: часы заведены и просрочены — порт мёртв",
-              !state.isLaneAlive(state.utr(4), 0));
         check("П2: applyArchived переносит записанные часы (кламп)",
               state.utr(4).laneAliveMs[0] == qMin(d2.laneAliveMs[0],
                                                   state.nowMs()));
@@ -240,7 +238,8 @@ int main(int argc, char **argv)
                 if (ri->toolTip().contains(QStringLiteral(
                         "Легенда обозначений")))
                     legend = ri;
-        check("П3: легенда найдена", legend != nullptr);
+        // v1.2: легенда на схеме не рисуется (отдельное окно)
+        check("П3: легенды на схеме нет (окно «Легенда обозначений»)", legend == nullptr);
         // Колонна АРМ: три блока; ищем блок «АРМ-ШН» (подсказка/текст)
         QGraphicsRectItem *arm = nullptr;
         for (QGraphicsItem *it : view.scene()->items())

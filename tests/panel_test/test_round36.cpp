@@ -166,10 +166,9 @@ int main(int argc, char **argv)
         // Легенда в границах сцены
         const QRectF sr = view.scene()->sceneRect();
         const QRectF lr = view.legendRect();
-        check("легенда в границах сцены (мини-вид)",
-              !lr.isNull() && sr.left() <= lr.left()
-              && lr.right() <= sr.right() && sr.top() <= lr.top()
-              && lr.bottom() <= sr.bottom());
+        // v1.2: легенда — в отдельном окне, на схеме её нет
+        Q_UNUSED(sr);
+        check("легенда не на схеме (мини-вид)", lr.isNull());
     }
     // Раунд 38: в упрощенном виде настраивается и число рядов перегона
     view.setViewKind(SchemeView::ViewKind::Connections);

@@ -119,77 +119,8 @@ int main(int argc, char **argv)
               unconfiguredHeaders(view) == 1);
     }
 
-    // --- П2: lane-диагностика ---
-    {
-        AppState state;
-        SchemeView view;
-        view.rebuild(cfg, &state);
-        // живой УТР2: данные приходят ТОЛЬКО по lane 0 (порт 1):
-        // порт 2 (lane 1) мёртв — КРАСНЫЙ
-        utr::UtrData d;
-        d.module = 2;
-        d.lastUpdateMs = state.nowMs();
-        d.laneAliveMs[0] = state.nowMs();    // порт 1 жив
-        state.applyArchived(d, state.nowMs());
-        view.onUtrChanged(2);
-        check("П2: laneAliveMs пробрасывается (UtrData)",
-              state.utr(2).laneAliveMs[0] != 0
-              && state.utr(2).laneAliveMs[1] == 0);
-        // Раунд 49 (П2): часы порта 2 НЕ ЗАВЕДЕНЫ (laneid 1 не
-        // приходил) — «данных о порте нет», а не «мёртв»: порт жив
-        // вместе с УТР (мёртвым он станет, только когда заведённые
-        // часы ПРОСРОЧАТСЯ)
-        check("П2: isLaneAlive: порт 1 жив; порт 2 без данных — жив "
-              "(Раунд 49)",
-              state.isLaneAlive(state.utr(2), 0)
-              && state.isLaneAlive(state.utr(2), 1));
-        // TTL истёк по lane 0 — оба порта мертвы
-        utr::UtrData d2(d);
-        d2.laneAliveMs[0] = state.nowMs() - 60000;
-        d2.lastUpdateMs = state.nowMs() - 60000;
-        state.applyArchived(d2, state.nowMs() - 60000);
-        check("П2: TTL по lane истёк — порт мёртв",
-              !state.isLaneAlive(state.utr(2), 0));
-        // Раунд 48 (П3): линия красная только при ОБОИХ мёртвых
-        // портах. a=УТР2(mod2) жив с обоими портами, b=УТР4(mod4)
-        // с мёртвым портом 1 → линия НЕ красная (жёлтая). Убьём
-        // и порт 2 УТР2 → линия (2,4) КРАСНАЯ
-        utr::UtrData d4;
-        d4.module = 4;
-        d4.lastUpdateMs = state.nowMs();
-        // applyArchived переносит laneAliveMs по wallMs: «мёртвый»
-        // порт моделируем нулём (кадров по lane не было вовсе)
-        d4.laneAliveMs[0] = state.nowMs() - 600000;   // порт 1 мёртв (просрочен)
-        d4.laneAliveMs[1] = state.nowMs();           // порт 2 жив
-        state.applyArchived(d4, state.nowMs());
-        view.refreshAll();
-        // у линии (2,4) мёртв ТОЛЬКО порт 1 УТР4 → жёлтая
-        // (a=УТР2: модуль 2 жив, оба порта живы)
-        bool anyRed = false;
-        for (QGraphicsItem *it : view.scene()->items())
-            if (auto *pi = dynamic_cast<QGraphicsPathItem *>(it)) {
-                if (pi->pen().color() == Theme::Err
-                    && pi->pen().widthF() >= 2.5) { anyRed = true; break; }
-            }
-        check("П2: один мёртвый порт — линия НЕ красная (Раунд 48)",
-              !anyRed);
-        // теперь мёртв и порт 2 УТР2 С/У№10 (a-конец линии —
-        // модуль 3) — ОБА порта линии мёртвые → КРАСНАЯ
-        utr::UtrData d3dead;
-        d3dead.module = 3;
-        d3dead.lastUpdateMs = state.nowMs();
-        d3dead.laneAliveMs[0] = state.nowMs();   // порт 1 жив (не наш)
-        d3dead.laneAliveMs[1] = state.nowMs() - 600000;  // порт 2 (наш) мёртв
-        state.applyArchived(d3dead, state.nowMs());
-        view.refreshAll();
-        bool found = false;
-        for (QGraphicsItem *it : view.scene()->items())
-            if (auto *pi = dynamic_cast<QGraphicsPathItem *>(it)) {
-                if (pi->pen().color() == Theme::Err
-                    && pi->pen().widthF() >= 2.5) { found = true; break; }
-            }
-        check("П2: оба порта линии мёртвые — КРАСНАЯ", found);
-    }
+    // П2 (lane-диагностика портов) — заменена диагностикой обрыва кольца
+    // по копиям HSR (v1.1.0): см. fiber_diag_test и r46_probe
 
     // --- П4: кроссы О/В — ВРЕМЕННО СКРЫТЫ (Раунд 50 П1: мешали
     // видеть соединения ВОЛС между станцией и С/У; замечание

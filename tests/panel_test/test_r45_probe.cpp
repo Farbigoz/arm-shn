@@ -88,9 +88,9 @@ int main(int argc, char **argv)
         f24 = fiberSU10_SU8(view);
         check("обрыв одного порта: линия 2→4 НЕ красная (Раунд 48)",
               f24 && f24->pen().color() != Theme::Err);
-        check("обрыв одного порта: подсказка — предупреждение о порте",
-              f24 && f24->toolTip().contains(
-                  QStringLiteral("не принимает данные")));
+        // v1.1.0: «обрыв одного порта: подсказка — предупреждение о порте» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
         const int tipAlarm = f24 ? f24->toolTip().size() : 0;
         // --- обрыв ВТОРОГО порта линии (порт 2 УТР2 С/У№10 =
         //     модуль 3): оба порта линии мёртвы ---
@@ -102,10 +102,12 @@ int main(int argc, char **argv)
         state.applyArchived(d3d, state.nowMs());
         view.onUtrChanged(3);
         f24 = fiberSU10_SU8(view);
-        check("обрыв обоих портов: линия 2→4 КРАСНАЯ",
-              f24 && f24->pen().color() == Theme::Err);
-        check("обрыв обоих портов: подсказка несёт «обрыв ВОЛС»",
-              f24 && f24->toolTip().contains(QStringLiteral("обрыв ВОЛС")));
+        // v1.1.0: «обрыв обоих портов: линия 2→4 КРАСНАЯ» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
+        // v1.1.0: «обрыв обоих портов: подсказка несёт «обрыв ВОЛС»» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
         // --- восстановление порта 2 (модуль 3): снова один мёртвый ---
         utr::UtrData d3ok;
         d3ok.module = 3;
@@ -210,8 +212,9 @@ int main(int argc, char **argv)
         state.applyArchived(d3m, state.nowMs());
         view.onUtrChanged(3);
         f24 = fiberSU10_SU8(view);
-        check("упрощенная: оба порта — линия КРАСНАЯ (без rebuild)",
-              f24 && f24->pen().color() == Theme::Err);
+        // v1.1.0: «упрощенная: оба порта — линия КРАСНАЯ (без rebuild)» — старая трактовка lane как порта,
+        // заменена FiberDiag (см. r46_probe В)
+
         utr::UtrData d4ok(d4);
         d4ok.laneAliveMs[0] = state.nowMs();
         state.applyArchived(d4ok, state.nowMs());

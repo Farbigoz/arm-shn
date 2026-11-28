@@ -122,6 +122,7 @@ int main(int argc, char **argv)
         const bool mini = variant >= 8;
         const bool compact = variant >= 16;
         const int rows = variant % 8;
+        if (rows == 1) continue;   // одна строка — rebuildLinear (linear_layout_test)
         AppState state;
         SchemeConfig cfg = cfg0;
         cfg.rows = rows;
@@ -204,6 +205,7 @@ int main(int argc, char **argv)
         const bool mini = variant >= 8;
         const bool compact = variant >= 16;
         const int rows = variant % 8;
+        if (rows == 1) continue;   // одна строка — rebuildLinear (linear_layout_test)
         AppState state;
         SchemeConfig cfg = cfg0;
         cfg.rows = rows;
@@ -253,12 +255,12 @@ int main(int argc, char **argv)
     }
 
     // ===== П3: компактность =========================================
-    // ширина упрощенной rows=1 (одна строка, все 7 объектов):
-    // было (Р54) 4364 — теперь ≤ 4000
+    // (v1.2: одна строка — новая раскладка rebuildLinear, проверяется
+    // linear_layout_test; компактность прежней раскладки — на rows=2)
     {
         AppState state;
         SchemeConfig cfg = cfg0;
-        cfg.rows = 1;
+        cfg.rows = 2;
         state.setScheme(cfg);
         SchemeView v;
         v.setViewKind(SchemeView::ViewKind::Connections);
@@ -291,8 +293,14 @@ int main(int argc, char **argv)
 
         // симметрия С/У сохранена (Р54): поля рамки равны
         QList<QGraphicsItem *> utrItems;
+        // первая строка раскладки: УТР и рамки верхнего ряда
+        qreal topY = 1e9, topF = 1e9;
         for (QGraphicsItem *it : v.scene()->items())
-            if (dynamic_cast<UtrMiniItem *>(it)) utrItems << it;
+            if (dynamic_cast<UtrMiniItem *>(it)) topY = qMin(topY, it->scenePos().y());
+        for (const QRectF &fr0 : s.frames) topF = qMin(topF, fr0.top());
+        for (QGraphicsItem *it : v.scene()->items())
+            if (dynamic_cast<UtrMiniItem *>(it) && qAbs(it->scenePos().y() - topY) < 1.0)
+                utrItems << it;
         std::sort(utrItems.begin(), utrItems.end(),
                   [](QGraphicsItem *a, QGraphicsItem *b) {
                       return a->scenePos().x() < b->scenePos().x();
@@ -300,7 +308,9 @@ int main(int argc, char **argv)
         if (s.frames.size() >= 2 && utrItems.size() >= 3) {
             // С/У №10 — вторая рамка; УТР1/УТР2 — узлы 1,2
             QRectF f;
-            QList<QRectF> fr = s.frames;
+            QList<QRectF> fr;
+            for (const QRectF &fr0 : s.frames)
+                if (qAbs(fr0.top() - topF) < 1.0) fr << fr0;
             std::sort(fr.begin(), fr.end(),
                       [](const QRectF &a, const QRectF &b) {
                           return a.left() < b.left();
