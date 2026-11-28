@@ -1,8 +1,10 @@
 #include "unimon/engine/engine.h"
 
+#include "unimon/io/archivefolder.h"
+#include "unimon/io/archivewriter.h"
 #include "unimon/io/hsrsource.h"
-#include "unimon/io/recorder.h"
 #include "unimon/io/serialsource.h"
+#include "unimon/io/sourceset.h"
 #include "unimon/io/udpsource.h"
 
 #include <QCoreApplication>
@@ -61,11 +63,11 @@ QString makeTempPath()
 }
 
 /*
- * Копирует первые limit байт файла (весь файл при limit < 0). Своими руками:
- * исходный файл может быть открыт на запись самой программой, и системное
- * копирование на Windows на этом спотыкается.
+ * Копирует первые limit байт файла (весь файл при limit < 0) и дописывает tail.
+ * Своими руками: исходный файл может быть открыт на запись самой программой, и
+ * системное копирование на Windows на этом спотыкается.
  */
-bool copyFile(const QString &from, const QString &to, qint64 limit, QString &error)
+bool copyFile(const QString &from, const QString &to, qint64 limit, const QByteArray &tail, QString &error)
 {
     QFile in(from);
 
@@ -100,7 +102,7 @@ bool copyFile(const QString &from, const QString &to, qint64 limit, QString &err
         limit -= chunk.size();
     }
 
-    if (!out.commit()) {
+    if (out.write(tail) != tail.size() || !out.commit()) {
         error = out.errorString();
 
         return false;
@@ -114,70 +116,75 @@ bool copyFile(const QString &from, const QString &to, qint64 limit, QString &err
 Engine::Engine(QObject *parent)
     : QObject(parent),
       m_ingest(&m_registry),
-      m_udp(new UdpSource),
-      m_hsr(new HsrSource),
-      m_serial(new SerialSource),
-      m_recorder(new Recorder),
+      m_sources(new SourceSet),
       m_tempPath(makeTempPath())
 {
     connect(&m_marks, &MarkStore::changed, this, &Engine::onMarksChanged);
 
-    registerDatagramTypes();
     removeStaleTempFiles();
 
     m_tempLock = std::make_unique<QLockFile>(lockPath(m_tempPath));
     m_tempLock->setStaleLockTime(0);
     m_tempLock->tryLock(0);
 
-    m_ioThread.setObjectName(QStringLiteral("unimon-io"));
+    /* Пачка приходит сюда уже записанной во временный файл. */
+    connect(m_sources.get(), &SourceSet::datagrams, this, &Engine::onLiveDatagrams);
 
-    for (QObject *o : {static_cast<QObject *>(m_udp), static_cast<QObject *>(m_hsr), static_cast<QObject *>(m_serial),
-                       static_cast<QObject *>(m_recorder)}) {
-        o->moveToThread(&m_ioThread);
-        connect(&m_ioThread, &QThread::finished, o, &QObject::deleteLater);
-    }
+    connect(m_sources.get(), &SourceSet::udpStateChanged, this, &Engine::udpStateChanged);
+    connect(m_sources.get(), &SourceSet::adapterStateChanged, this, &Engine::adapterStateChanged);
+    connect(m_sources.get(), &SourceSet::adapterStateChanged, this, &Engine::onAdapterState);
+    connect(m_sources.get(), &SourceSet::serialStateChanged, this, &Engine::serialStateChanged);
+    connect(m_sources.get(), &SourceSet::serialStateChanged, this, &Engine::onSerialState);
+    connect(m_sources.get(), &SourceSet::adapterWaiting, this, &Engine::adapterWaiting);
+    connect(m_sources.get(), &SourceSet::serialWaiting, this, &Engine::serialWaiting);
+    connect(m_sources.get(), &SourceSet::serialStats, this, &Engine::serialStats);
+    connect(m_sources->archive(), &ArchiveFolder::stateChanged, this, &Engine::onRecorderState);
+    connect(m_sources->archive(), &ArchiveFolder::partStarted, this, &Engine::onPartStarted);
+    connect(m_sources->archive(), &ArchiveFolder::partDeleted, this, &Engine::onPartDeleted);
+    connect(m_sources->archive(), &ArchiveFolder::spaceLow, this, &Engine::spaceLow);
+    connect(m_sources->archive(), &ArchiveFolder::statusChanged, this,
+            [this](const ArchiveStatus &status) { m_archiveStatus = status; });
 
-    /* Запись стоит в потоке источников и получает датаграммы раньше разбора. */
-    connect(m_udp, &UdpSource::datagrams, m_recorder, &Recorder::write);
-    connect(m_hsr, &HsrSource::datagrams, m_recorder, &Recorder::write);
-    connect(m_serial, &SerialSource::datagrams, m_recorder, &Recorder::write);
-    connect(m_udp, &UdpSource::datagrams, this, &Engine::onLiveDatagrams);
-    connect(m_hsr, &HsrSource::datagrams, this, &Engine::onLiveDatagrams);
-    connect(m_serial, &SerialSource::datagrams, this, &Engine::onLiveDatagrams);
-
-    connect(m_udp, &UdpSource::stateChanged, this, &Engine::udpStateChanged);
-    connect(m_hsr, &HsrSource::adapterStateChanged, this, &Engine::adapterStateChanged);
-    connect(m_hsr, &HsrSource::adapterStateChanged, this, &Engine::onAdapterState);
-    connect(m_serial, &SerialSource::portStateChanged, this, &Engine::serialStateChanged);
-    connect(m_serial, &SerialSource::portStateChanged, this, &Engine::onSerialState);
-    connect(m_serial, &SerialSource::portStats, this, &Engine::serialStats);
-    connect(m_recorder, &Recorder::stateChanged, this, &Engine::onRecorderState);
-
-    m_ioThread.start();
+    /*
+     * Закрытые части папки архива индексируются в фоне. Временный файл - нет: он
+     * живёт до следующего захвата; сохранённый захват индексируется при открытии.
+     */
+    m_sources->io([this] { m_sources->archive()->setIndexing(true, false); });
 }
 
 Engine::~Engine()
 {
-    /* Сокеты, захват и файл закрываются в своём потоке; дожидаемся этого. */
-    io([this] {
-        m_udp->stop();
-        m_hsr->closeAll();
-        m_serial->closeAll();
-        m_recorder->stop();
-    });
-
-    m_ioThread.quit();
-    m_ioThread.wait();
+    /* Источники и временный файл закрываются в потоке ввода-вывода; после этого файл можно стереть. */
+    m_sources.reset();
 
     QFile::remove(m_tempPath);
     m_tempLock->unlock();
 }
 
-/* Выполняет f в потоке ввода-вывода и дожидается конца. */
-template <class F>
-void Engine::io(F &&f)
+SerialSource *Engine::serialSource()
 {
-    QMetaObject::invokeMethod(m_recorder, std::forward<F>(f), Qt::BlockingQueuedConnection);
+    return m_sources->serial();
+}
+
+bool Engine::setRecordMode(const RecordMode mode, const ArchiveFolderOptions &options, QString *error)
+{
+    if (m_state == CaptureState::Running) {
+        if (error) {
+            *error = QStringLiteral("идёт захват: куда его писать, меняется только между захватами");
+        }
+
+        return false;
+    }
+
+    m_recordMode = mode;
+    m_recordOptions = options;
+
+    return true;
+}
+
+void Engine::configureArchive(const std::function<void(ArchiveFolder *)> &f)
+{
+    m_sources->io([&] { f(m_sources->archive()); });
 }
 
 /*
@@ -185,34 +192,27 @@ void Engine::io(F &&f)
  * ставят метки в этом потоке, поэтому всё прочитанное раньше получило метку
  * меньше начала, а всё прочитанное позже попадёт и в файл, и в разбор.
  *
- * known - схемы, известные до начала захвата: в файле они встают первыми, с
- * временем его начала. Устройство может прислать схему нескоро, а без неё
- * открытый потом файл не разобрался бы.
+ * Схемы, известные до начала захвата, запись сама ставит в начало файла, с
+ * временем его начала: устройство может прислать схему нескоро, а без неё
+ * открытый потом файл не разобрался бы. Текст в error, если файл не открылся.
  */
-TimeUs Engine::startRecording(QVector<Datagram> known)
+TimeUs Engine::startRecording(QString *error)
 {
     const TimeUs origin = monoNowUs();
+    ArchiveFolder *archive = m_sources->archive();
 
-    m_recorder->start(m_tempPath, origin);
-
-    if (!known.isEmpty()) {
-        for (Datagram &d : known) {
-            d.pcUs = origin;
-        }
-
-        m_recorder->write(known);
+    /* Поток интерфейса ждёт в io(): настройки записи читаются без гонки. */
+    if (m_recordMode == RecordMode::Folder) {
+        archive->start(m_recordOptions, origin, error);
+    } else {
+        archive->setSpaceLimits(m_recordOptions.minFreeBytes, m_recordOptions.warnFreeBytes);
+        archive->openFile(m_tempPath, origin, error);
     }
 
     return origin;
 }
 
-QVector<Datagram> Engine::knownSchemas() const
-{
-    /* Схемы из открытого файла новый захват не переживают, см. beginCapture. */
-    return (m_state != CaptureState::File) ? m_ingest.knownSchemas() : QVector<Datagram>();
-}
-
-void Engine::beginCapture(const TimeUs originMono)
+void Engine::beginCapture(const TimeUs originMono, const QString &recordError)
 {
     /* Схемы из открытого файла к живым устройствам отношения не имеют. */
     const bool keepSchemas = (m_state != CaptureState::File);
@@ -227,12 +227,19 @@ void Engine::beginCapture(const TimeUs originMono)
     m_registry.setOriginWallMs(m_startWallMs);
     m_saved = false;
     m_capturePath.clear();
-    m_recordError.clear();
+    m_parts.clear();
+    m_archive.reset();
+    m_recordError = recordError;
     m_captureNote.clear();
     m_marksPath.clear();
+    m_partMarks.clear();
     m_marks.clear();
     m_acceptLive = true;
     m_state = CaptureState::Running;
+
+    /* Папка, которая не открылась, - не захват в папку: на диске его нет вовсе. */
+    m_folderCapture = (m_recordMode == RecordMode::Folder) && recordError.isEmpty();
+    m_captureFolder = m_folderCapture ? QDir(m_recordOptions.folder).absolutePath() : QString();
 
     emit captureChanged();
 }
@@ -243,7 +250,7 @@ void Engine::endCaptureIfIdle()
         return;
     }
 
-    io([this] { m_recorder->stop(); });
+    m_sources->io([this] { m_sources->archive()->close(); });
 
     /* Датаграммы, которые ещё в очереди к этому потоку, получили метку раньше: за "сейчас" они не выйдут. */
     m_registry.stopClock(monoNowUs() - m_origin);
@@ -255,23 +262,23 @@ void Engine::endCaptureIfIdle()
 void Engine::startUdp(const quint16 port)
 {
     const bool first = !sourcesActive();
-    const QVector<Datagram> known = first ? knownSchemas() : QVector<Datagram>();
     bool ok = false;
     TimeUs origin = 0;
+    QString recordError;
 
-    io([&] {
-        m_udp->start(port);
-        ok = m_udp->isListening();
+    m_sources->io([&] {
+        m_sources->udp()->start(port);
+        ok = m_sources->udp()->isListening();
 
         if (ok && first) {
-            origin = startRecording(known);
+            origin = startRecording(&recordError);
         }
     });
 
     m_udpOn = ok;
 
     if (ok && first) {
-        beginCapture(origin);
+        beginCapture(origin, recordError);
     } else {
         endCaptureIfIdle();
     }
@@ -279,7 +286,7 @@ void Engine::startUdp(const quint16 port)
 
 void Engine::stopUdp()
 {
-    io([this] { m_udp->stop(); });
+    m_sources->io([this] { m_sources->udp()->stop(); });
 
     m_udpOn = false;
     endCaptureIfIdle();
@@ -287,22 +294,22 @@ void Engine::stopUdp()
 
 void Engine::setHsrPort(const quint16 port)
 {
-    io([this, port] { m_hsr->setPort(port); });
+    m_sources->io([this, port] { m_sources->hsr()->setPort(port); });
 }
 
 void Engine::openAdapter(const QString &id, const QString &description)
 {
     const bool first = !sourcesActive();
-    const QVector<Datagram> known = first ? knownSchemas() : QVector<Datagram>();
     bool ok = false;
     TimeUs origin = 0;
+    QString recordError;
 
-    io([&] {
-        m_hsr->openAdapter(id, description);
-        ok = m_hsr->isOpen(id);
+    m_sources->io([&] {
+        m_sources->openAdapterNow(id, description);
+        ok = m_sources->hsr()->isOpen(id);
 
         if (ok && first) {
-            origin = startRecording(known);
+            origin = startRecording(&recordError);
         }
     });
 
@@ -313,13 +320,13 @@ void Engine::openAdapter(const QString &id, const QString &description)
     m_adapters.insert(id);
 
     if (first) {
-        beginCapture(origin);
+        beginCapture(origin, recordError);
     }
 }
 
 void Engine::closeAdapter(const QString &id)
 {
-    io([this, id] { m_hsr->closeAdapter(id); });
+    m_sources->io([this, id] { m_sources->closeAdapterNow(id); });
 
     m_adapters.remove(id);
     endCaptureIfIdle();
@@ -328,16 +335,16 @@ void Engine::closeAdapter(const QString &id)
 void Engine::openSerial(const QString &port, const int baud)
 {
     const bool first = !sourcesActive();
-    const QVector<Datagram> known = first ? knownSchemas() : QVector<Datagram>();
     bool ok = false;
     TimeUs origin = 0;
+    QString recordError;
 
-    io([&] {
-        m_serial->openPort(port, baud);
-        ok = m_serial->isOpen(port);
+    m_sources->io([&] {
+        m_sources->openSerialNow(port, baud);
+        ok = m_sources->serial()->isOpen(port);
 
         if (ok && first) {
-            origin = startRecording(known);
+            origin = startRecording(&recordError);
         }
     });
 
@@ -353,13 +360,13 @@ void Engine::openSerial(const QString &port, const int baud)
     m_serials.insert(port);
 
     if (first) {
-        beginCapture(origin);
+        beginCapture(origin, recordError);
     }
 }
 
 void Engine::closeSerial(const QString &port)
 {
-    io([this, port] { m_serial->closePort(port); });
+    m_sources->io([this, port] { m_sources->closeSerialNow(port); });
 
     m_serials.remove(port);
     endCaptureIfIdle();
@@ -367,11 +374,7 @@ void Engine::closeSerial(const QString &port)
 
 void Engine::stopSources()
 {
-    io([this] {
-        m_udp->stop();
-        m_hsr->closeAll();
-        m_serial->closeAll();
-    });
+    m_sources->io([this] { m_sources->closeAllNow(); });
 
     m_udpOn = false;
     m_adapters.clear();
@@ -379,14 +382,59 @@ void Engine::stopSources()
     endCaptureIfIdle();
 }
 
+bool Engine::serialGone(const QString &port)
+{
+    bool waiting = false;
+
+    m_sources->io([&] {
+        m_sources->dropSerialNow(port, QStringLiteral("порт пропал из системы"));
+        waiting = m_sources->isWaiting(SourceKind::Serial, port);
+    });
+
+    if (!waiting) {
+        m_serials.remove(port);
+        endCaptureIfIdle();
+    }
+
+    return waiting;
+}
+
+bool Engine::adapterGone(const QString &id)
+{
+    bool waiting = false;
+
+    m_sources->io([&] {
+        m_sources->dropAdapterNow(id, QStringLiteral("карта пропала из системы"));
+        waiting = m_sources->isWaiting(SourceKind::Hsr, id);
+    });
+
+    if (!waiting) {
+        m_adapters.remove(id);
+        endCaptureIfIdle();
+    }
+
+    return waiting;
+}
+
+void Engine::setAutoReconnect(const bool on)
+{
+    /* Ждущие источники при выключении закроются с ошибкой; это разберут onSerialState и onAdapterState. */
+    m_sources->setAutoReconnect(on);
+}
+
+bool Engine::autoReconnect() const
+{
+    return m_sources->autoReconnect();
+}
+
 void Engine::clearCapture()
 {
     if (m_state == CaptureState::Running) {
-        const QVector<Datagram> known = knownSchemas();
         TimeUs origin = 0;
+        QString recordError;
 
-        io([&] { origin = startRecording(known); });
-        beginCapture(origin);
+        m_sources->io([&] { origin = startRecording(&recordError); });
+        beginCapture(origin, recordError);
 
         return;
     }
@@ -397,11 +445,15 @@ void Engine::clearCapture()
     m_acceptLive = false;
     m_startWallMs = 0;
     m_capturePath.clear();
+    m_parts.clear();
+    m_archive.reset();
     m_recordError.clear();
     m_captureNote.clear();
     m_marksPath.clear();
+    m_partMarks.clear();
     m_marks.clear();
     m_state = CaptureState::Empty;
+    m_folderCapture = false;
     QFile::remove(m_tempPath);
 
     emit captureChanged();
@@ -409,8 +461,15 @@ void Engine::clearCapture()
 
 bool Engine::openCapture(const QString &path, QString *error)
 {
-    /* Сначала проверяем, что это захват: не открывшийся файл ничего не меняет. */
-    if (!RecordReader().open(path, error)) {
+    return openCaptures(QStringList{path}, error);
+}
+
+bool Engine::openCaptures(const QStringList &paths, QString *error)
+{
+    /* Сначала проверяем, что это захват и файлы складываются: не открывшийся захват ничего не меняет. */
+    QVector<CapturePart> parts;
+
+    if (!planCaptureFiles(paths, &parts, error)) {
         return false;
     }
 
@@ -421,24 +480,69 @@ bool Engine::openCapture(const QString &path, QString *error)
 
     CaptureFileInfo info;
 
-    if (!loadCaptureFile(path, &m_registry, &m_ingest, &info, error)) {
+    if (!loadCaptureParts(parts, &m_registry, &m_ingest, &info, error)) {
         return false;
     }
 
+    /*
+     * Разбор прогнал файл с чистого листа и схем живых устройств больше не знает.
+     * Запись забывает их тоже: следующий захват начнётся с тем, что видно на экране.
+     */
+    m_sources->io([this] { m_sources->writer()->forgetSchemas(); });
+
+    const bool several = info.parts.size() > 1;
+
     m_startWallMs = info.startWallMs;
-    m_capturePath = path;
+    m_parts = info.parts;
+    m_capturePath = m_parts.first().path;
     m_recordError.clear();
-    m_captureNote = info.damaged ? QStringLiteral("файл оборван или испорчен, показано то, что прочиталось: %1 датаграмм")
-                                       .arg(info.datagrams)
-                                 : QString();
+    m_folderCapture = false;
+
+    if (several) {
+        m_captureNote = damagedPartsNote(m_parts);
+    } else {
+        m_captureNote = info.damaged ? QStringLiteral("файл оборван или испорчен, показано то, что прочиталось: %1 датаграмм")
+                                           .arg(info.datagrams)
+                                     : QString();
+    }
+
     m_state = CaptureState::File;
+    m_archive.reset();
+
+    loadCaptureMarks();
+
+    emit captureChanged();
+
+    return true;
+}
+
+void Engine::loadCaptureMarks()
+{
+    const bool several = m_parts.size() > 1;
 
     /* Метки открытого захвата - из файла рядом с ним; дальше они туда же и пишутся. */
     m_marksPath.clear();
+    m_partMarks.clear();
     m_marks.clear();
-    m_marksPath = MarkStore::markFileFor(path);
+    m_marksPath = MarkStore::markFileFor(m_capturePath);
 
-    if (QFileInfo::exists(m_marksPath)) {
+    if (several) {
+        QVector<PartMarks::Part> marksParts;
+
+        for (const CapturePart &part : qAsConst(m_parts)) {
+            marksParts.append({part.path, part.offsetUs});
+        }
+
+        m_marksQuiet = true;
+
+        const QString marksNote = m_partMarks.load(marksParts, &m_marks);
+
+        m_marksQuiet = false;
+
+        if (!marksNote.isEmpty()) {
+            m_captureNote += (m_captureNote.isEmpty() ? QString() : QStringLiteral("; ")) + marksNote;
+        }
+    } else if (QFileInfo::exists(m_marksPath)) {
         QString marksError;
 
         m_marksQuiet = true;
@@ -452,10 +556,69 @@ bool Engine::openCapture(const QString &path, QString *error)
 
         m_marksQuiet = false;
     }
+}
+
+bool Engine::openArchive(const QStringList &paths, const ArchiveOptions &options, const IndexProgress &progress,
+                         QString *error)
+{
+    /* Сначала индексы и весь период: не открывшийся архив ничего не меняет. */
+    auto reader = std::make_shared<ArchiveReader>();
+
+    if (!reader->open(paths, options, progress, error)) {
+        return false;
+    }
+
+    return openArchive(reader, error);
+}
+
+bool Engine::openArchive(std::shared_ptr<ArchiveReader> reader, QString *error)
+{
+    if (!reader || !reader->isOpen()) {
+        if (error) {
+            *error = QStringLiteral("архив не открыт");
+        }
+
+        return false;
+    }
+
+    stopSources();
+    m_acceptLive = false;
+
+    /* Весь период без данных: устройства, интервалы приёма, сигналы и значения на конец архива. */
+    m_ingest.reset(false);
+    reader->fillOutline(&m_registry);
+    m_sources->io([this] { m_sources->writer()->forgetSchemas(); });
+
+    m_archive = reader;
+    m_startWallMs = reader->startWallMs();
+    m_parts.clear();
+
+    for (const ArchivePart &part : reader->parts()) {
+        m_parts.append(part.capture);
+    }
+
+    m_capturePath = m_parts.first().path;
+    m_recordError.clear();
+    m_folderCapture = false;
+    m_captureNote = reader->note();
+    m_state = CaptureState::File;
+
+    loadCaptureMarks();
 
     emit captureChanged();
 
     return true;
+}
+
+QStringList Engine::captureFiles() const
+{
+    QStringList files;
+
+    for (const CapturePart &part : m_parts) {
+        files.append(part.path);
+    }
+
+    return files;
 }
 
 void Engine::onMarksChanged()
@@ -465,8 +628,10 @@ void Engine::onMarksChanged()
     }
 
     QString error;
+    const bool byParts = m_folderCapture || m_partMarks.partCount() > 1;
+    const bool ok = byParts ? m_partMarks.save(m_marks, &error) : writeMarks(m_marksPath, &error);
 
-    if (!writeMarks(m_marksPath, &error)) {
+    if (!ok) {
         m_captureNote = QStringLiteral("метки не сохранены: %1").arg(error);
         emit captureChanged();
     }
@@ -489,9 +654,17 @@ bool Engine::saveCapture(const QString &path, QString *error)
 
     if (m_state == CaptureState::Empty) {
         text = QStringLiteral("сохранять нечего: захват пуст");
+    } else if (m_state != CaptureState::File && m_folderCapture) {
+        text = QStringLiteral("захват уже записан в папку архива %1 частями; открыть их одним захватом - "
+                              "«Захват → Открыть папку архива…»")
+                   .arg(QDir::toNativeSeparators(m_captureFolder));
     } else if (m_state != CaptureState::File && !m_recordError.isEmpty()) {
-        /* Во временном файле не то, что на экране: только начало захвата или вовсе прежний захват. */
-        text = QStringLiteral("захват не записывался на диск (%1)").arg(m_recordError);
+        /* Во временном файле не то, что на экране: только начало захвата, вовсе ничего или прежний захват. */
+        text = QStringLiteral("захват записан на диск не целиком (%1)").arg(m_recordError);
+    } else if (m_state == CaptureState::File && m_archive) {
+        text = QStringLiteral("архив открыт по участкам: он уже на диске частями, одним файлом его не сохранить");
+    } else if (m_state == CaptureState::File && m_parts.size() > 1) {
+        ok = saveMerged(path, text);
     } else {
         const QString source = (m_state == CaptureState::File) ? m_capturePath : m_tempPath;
 
@@ -503,16 +676,25 @@ bool Engine::saveCapture(const QString &path, QString *error)
 
         /*
          * Идущий захват продолжает писаться, пока его копируют: в потоке записи
-         * узнаём только, сколько уже записано целыми записями, а копируем здесь,
-         * чтобы приём не стоял.
+         * начатый блок закрывается и узнаётся, сколько записано целыми блоками, а
+         * копируется это здесь, чтобы приём не стоял. К копии дописывается
+         * оглавление этих блоков - получается целый файл.
          */
         qint64 limit = -1;
+        QByteArray tail;
 
         if (m_state == CaptureState::Running) {
-            io([&] { limit = m_recorder->position(); });
+            RecordedPrefix prefix;
+
+            m_sources->io([&] { prefix = m_sources->writer()->recorded(); });
+
+            if (prefix.bytes >= 0) {
+                limit = prefix.bytes;
+                tail = recordTrailer(prefix.blocks, prefix.bytes);
+            }
         }
 
-        ok = copyFile(source, path, limit, text);
+        ok = copyFile(source, path, limit, tail, text);
 
         /* Метки едут вместе с захватом. Остановленный захват дальше ведёт их в файле рядом с сохранённым. */
         if (ok) {
@@ -538,8 +720,53 @@ bool Engine::saveCapture(const QString &path, QString *error)
     return ok;
 }
 
+bool Engine::saveMerged(const QString &path, QString &error)
+{
+    if (!writeMergedCapture(m_parts, path, &error)) {
+        return false;
+    }
+
+    const QString marksPath = MarkStore::markFileFor(path);
+    QString marksError;
+
+    if (!writeMarks(marksPath, &marksError)) {
+        error = QStringLiteral("захват сохранён, но метки записать не удалось: %1").arg(marksError);
+        return false;
+    }
+
+    /*
+     * Дальше это захват из одного сохранённого файла - такой же, каким он откроется
+     * из него: та же ось, те же метки, файл цел.
+     */
+    CapturePart merged;
+
+    merged.path = path;
+    merged.startWallMs = m_parts.first().startWallMs;
+    merged.startMonoUs = m_parts.first().startMonoUs;
+    merged.durationUs = m_registry.now();
+
+    for (const CapturePart &part : qAsConst(m_parts)) {
+        merged.datagrams += part.datagrams;
+    }
+
+    m_parts = {merged};
+    m_capturePath = path;
+    m_marksPath = marksPath;
+    m_partMarks.clear();
+    m_captureNote.clear();
+
+    emit captureChanged();
+
+    return true;
+}
+
 bool Engine::hasUnsavedCapture() const
 {
+    /* Захват в папку уже на диске - если только запись не остановилась. */
+    if (m_folderCapture && m_recordError.isEmpty() && m_state != CaptureState::File) {
+        return false;
+    }
+
     switch (m_state) {
     case CaptureState::Running:
         return m_ingest.totals().datagrams > 0;
@@ -565,7 +792,8 @@ void Engine::onAdapterState(const QString &id, const bool open, const QString &e
     /*
      * Открытие и закрытие по команде учтены сразу в openAdapter и closeAdapter;
      * сюда они доходят с опозданием и уже ничего не значат. Интересен только
-     * отказ карты во время работы: проверяем, что она действительно закрыта.
+     * отказ карты во время работы: проверяем, что она действительно закрыта и
+     * не ждёт переподключения. Ждущая карта сюда не приходит вовсе.
      */
     Q_UNUSED(error)
 
@@ -575,7 +803,7 @@ void Engine::onAdapterState(const QString &id, const bool open, const QString &e
 
     bool stillOpen = false;
 
-    io([&] { stillOpen = m_hsr->isOpen(id); });
+    m_sources->io([&] { stillOpen = m_sources->hsr()->isOpen(id) || m_sources->isWaiting(SourceKind::Hsr, id); });
 
     if (!stillOpen) {
         m_adapters.remove(id);
@@ -594,7 +822,9 @@ void Engine::onSerialState(const QString &port, const bool open, const QString &
 
     bool stillOpen = false;
 
-    io([&] { stillOpen = m_serial->isOpen(port); });
+    m_sources->io([&] {
+        stillOpen = m_sources->serial()->isOpen(port) || m_sources->isWaiting(SourceKind::Serial, port);
+    });
 
     if (!stillOpen) {
         m_serials.remove(port);
@@ -611,12 +841,56 @@ void Engine::onRecorderState(const bool, const QString &, const QString &error)
     /* Сообщение могло относиться к прежней записи, уже заменённой новой. */
     bool recording = false;
 
-    io([&] { recording = m_recorder->isRecording(); });
+    m_sources->io([&] { recording = m_sources->writer()->isRecording(); });
 
     if (!recording) {
         m_recordError = error;
 
         emit captureChanged();
+    }
+}
+
+void Engine::onPartStarted(const QString &path, const qint64 startMonoUs)
+{
+    /* Сообщение могло задержаться в очереди с прежнего захвата: его части начаты раньше нынешнего. */
+    if (!m_folderCapture || m_state == CaptureState::File || startMonoUs < m_origin) {
+        return;
+    }
+
+    m_partMarks.addPart({path, startMonoUs - m_origin});
+
+    if (m_marksPath.isEmpty()) {
+        m_marksPath = MarkStore::markFileFor(path);
+    }
+
+    /* Метки, поставленные до первой части, ложатся в файлы только теперь. */
+    QString error;
+
+    if (!m_partMarks.save(m_marks, &error)) {
+        m_captureNote = QStringLiteral("метки не сохранены: %1").arg(error);
+        emit captureChanged();
+    }
+}
+
+void Engine::onPartDeleted(const QString &path)
+{
+    if (!m_folderCapture || m_state == CaptureState::File) {
+        return;
+    }
+
+    /* Файл меток удалён вместе с частью: её метки уходят и из захвата. */
+    const QVector<int> gone = m_partMarks.removePart(path, m_marks);
+
+    m_marksQuiet = true;
+
+    for (const int id : gone) {
+        m_marks.remove(id);
+    }
+
+    m_marksQuiet = false;
+
+    if (m_marksPath == MarkStore::markFileFor(path)) {
+        m_marksPath = m_partMarks.partCount() > 0 ? MarkStore::markFileFor(m_partMarks.firstPart()) : QString();
     }
 }
 

@@ -1,5 +1,8 @@
 #include "unimon/agent/query.h"
 
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include <cmath>
@@ -204,7 +207,9 @@ private slots:
                                       QStringLiteral("changes"),      QStringLiteral("timeline"),     QStringLiteral("find"),
                                       QStringLiteral("durations"),    QStringLiteral("stats"),        QStringLiteral("list_marks"),
                                       QStringLiteral("add_mark"),     QStringLiteral("update_mark"),  QStringLiteral("remove_mark"),
-                                      QStringLiteral("show")};
+                                      QStringLiteral("show"),         QStringLiteral("export_csv"),
+                                      QStringLiteral("archive_overview"), QStringLiteral("archive_summary"),
+                                      QStringLiteral("load_window")};
 
         QCOMPARE(names, expected);
     }
@@ -277,6 +282,7 @@ private slots:
         QCOMPARE(num(r.value(QStringLiteral("marks"))), qint64(1));
         QCOMPARE(num(r.value(QStringLiteral("history_samples"))), qint64(18));
         QCOMPARE(num(r.value(QStringLiteral("history_trimmed"))), qint64(0));
+        QVERIFY(r.value(QStringLiteral("files")).toArray().isEmpty());
         QCOMPARE(devices.size(), 1);
 
         const QJsonObject d = devices[0].toObject();
@@ -315,6 +321,26 @@ private slots:
         QVERIFY(num(d.value(QStringLiteral("receive_spans_total"))) > 50);
         QCOMPARE(d.value(QStringLiteral("receive_spans")).toArray().size(), 50);
         QVERIFY(d.value(QStringLiteral("receive_spans_truncated")).toBool());
+    }
+
+    void captureInfoListsFiles()
+    {
+        Fixture f;
+
+        /* Захват из двух файлов архива: между ними 5 с без записи, второй оборван. */
+        f.query.setFiles({{QStringLiteral("D:/arch/run_14.umrec"), 0, 8 * kSec, false},
+                          {QStringLiteral("D:/arch/run_15.umrec"), 13 * kSec, 20 * kSec, true}});
+
+        const QJsonArray files = f.ok(QStringLiteral("capture_info")).value(QStringLiteral("files")).toArray();
+
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files[0].toObject().value(QStringLiteral("path")).toString(), QStringLiteral("D:/arch/run_14.umrec"));
+        QCOMPARE(num(files[0].toObject().value(QStringLiteral("start_us"))), qint64(0));
+        QCOMPARE(num(files[0].toObject().value(QStringLiteral("end_us"))), qint64(8 * kSec));
+        QVERIFY(!files[0].toObject().value(QStringLiteral("damaged")).toBool());
+        QCOMPARE(files[1].toObject().value(QStringLiteral("path")).toString(), QStringLiteral("D:/arch/run_15.umrec"));
+        QCOMPARE(num(files[1].toObject().value(QStringLiteral("start_us"))), qint64(13 * kSec));
+        QVERIFY(files[1].toObject().value(QStringLiteral("damaged")).toBool());
     }
 
     void listSignals()
@@ -1183,6 +1209,81 @@ private slots:
         QVERIFY(f.fail(QStringLiteral("show"), obj({{QStringLiteral("from_us"), 5}, {QStringLiteral("to_us"), 1}})).contains(QStringLiteral("from_us")));
         QVERIFY(f.fail(QStringLiteral("show"), obj({{QStringLiteral("mark_id"), 77}})).contains(QStringLiteral("No mark")));
         QCOMPARE(shown.size(), 3);
+    }
+
+    void exportCsv()
+    {
+        Fixture f;
+        QTemporaryDir dir;
+
+        QVERIFY(dir.isValid());
+
+        const QString path = dir.filePath(QStringLiteral("out.csv"));
+        const auto read = [&path] {
+            QFile file(path);
+
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+
+        /* По умолчанию: длинная форма, ',' и '.', без BOM; первая строка участка - состояние на from_us. */
+        QJsonObject r = f.ok(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode, kTemp})},
+                                                                {QStringLiteral("path"), path},
+                                                                {QStringLiteral("from_us"), us(5)},
+                                                                {QStringLiteral("to_us"), us(9)}}));
+
+        QCOMPARE(num(r.value(QStringLiteral("rows"))), qint64(6));
+        QCOMPARE(r.value(QStringLiteral("path")).toString(), QDir::toNativeSeparators(path));
+        QCOMPARE(r.value(QStringLiteral("form")).toString(), QStringLiteral("long"));
+        QVERIFY(num(r.value(QStringLiteral("bytes"))) > 0);
+        QCOMPARE(read(), QByteArray("\"time, s\",signal,value,unit\r\n"
+                                    "5.000000,T/G/MODE,RUN,\r\n"
+                                    "5.000000,T/G/TEMP,20,C\r\n"
+                                    "6.000000,T/G/MODE,ERR,\r\n"
+                                    "6.000000,T/G/TEMP,15,C\r\n"
+                                    "8.000000,T/G/MODE,RUN,\r\n"
+                                    "8.000000,T/G/TEMP,30,C\r\n"));
+
+        /* Широкая форма и свои разделители; после перезапуска значения TEMP нет до нового отсчёта. */
+        r = f.ok(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode, kTemp})},
+                                                    {QStringLiteral("path"), path},
+                                                    {QStringLiteral("from_us"), us(8)},
+                                                    {QStringLiteral("form"), QStringLiteral("wide")},
+                                                    {QStringLiteral("separator"), QStringLiteral(";")},
+                                                    {QStringLiteral("decimal"), QStringLiteral(",")},
+                                                    {QStringLiteral("raw"), true},
+                                                    {QStringLiteral("bom"), true}}));
+
+        QCOMPARE(num(r.value(QStringLiteral("rows"))), qint64(3));
+        QCOMPARE(read(), QByteArray("\xEF\xBB\xBF" "time, s;T/G/MODE;T/G/MODE, raw;T/G/TEMP, C;T/G/TEMP, raw\r\n"
+                                    "8,000000;RUN;1;30;300\r\n"
+                                    "11,000000;RUN;1;5;50\r\n"
+                                    "12,000000;IDLE;0;5;50\r\n"));
+
+        /* Путь - только абсолютный и только .csv; ошибка файла не оставляет. */
+        QFile::remove(path);
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}, {QStringLiteral("path"), QStringLiteral("out.csv")}}))
+                    .contains(QStringLiteral("absolute")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}, {QStringLiteral("path"), dir.filePath(QStringLiteral("out.txt"))}}))
+                    .contains(QStringLiteral(".csv")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}})).contains(QStringLiteral("path")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({QStringLiteral("T/G/NOPE")})}, {QStringLiteral("path"), path}}))
+                    .contains(QStringLiteral("Unknown signal")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}, {QStringLiteral("path"), path},
+                                                          {QStringLiteral("form"), QStringLiteral("tall")}}))
+                    .contains(QStringLiteral("form")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}, {QStringLiteral("path"), path},
+                                                          {QStringLiteral("separator"), QStringLiteral(",")}, {QStringLiteral("decimal"), QStringLiteral(",")}}))
+                    .contains(QStringLiteral("differ")));
+        QVERIFY(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})},
+                                                          {QStringLiteral("path"), dir.filePath(QStringLiteral("no/dir/out.csv"))}}))
+                    .contains(QStringLiteral("failed")));
+        QVERIFY(!QFile::exists(path));
+
+        /* Пока идёт приём, инструмент не работает и файла не пишет. */
+        f.query.setBlocked(QStringLiteral("Capture is running"));
+        QCOMPARE(f.fail(QStringLiteral("export_csv"), obj({{QStringLiteral("signals"), paths({kMode})}, {QStringLiteral("path"), path}})),
+                 QStringLiteral("Capture is running"));
+        QVERIFY(!QFile::exists(path));
     }
 };
 

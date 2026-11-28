@@ -39,6 +39,7 @@
  */
 
 #include "unimon/app/traceconfig.h"
+#include "unimon/core/csvexport.h"
 #include "unimon/core/timebase.h"
 #include "unimon/core/trace.h"
 
@@ -113,9 +114,60 @@ struct SourceChoice {
      * каждого порта своя: на разных портах висят разные устройства.
      */
     QVector<SerialChoice> serial;
+
+    /* Переподключать пропавшие COM-порты и сетевые карты, а не останавливать их приём. */
+    bool reconnect = false;
 };
 
 bool operator==(const SourceChoice &a, const SourceChoice &b);
+
+/*
+ * Как выгружать в CSV (диалог "Экспорт в CSV"): запоминается между запусками.
+ * Что выгружать (сигналы и участок) не запоминается: по умолчанию это всегда
+ * лучи текущего графика за весь захват.
+ */
+struct ExportChoice {
+    CsvForm form = CsvForm::Wide;
+    CsvTime time = CsvTime::Elapsed;
+    bool raw = false;
+    QChar separator = QLatin1Char(';');
+    QChar decimal = QLatin1Char(',');
+    bool bom = true;
+    QString dir; // куда выгружали в последний раз
+};
+
+bool operator==(const ExportChoice &a, const ExportChoice &b);
+
+/*
+ * Куда пишется захват (диалог "Запись захвата"): запоминается между запусками.
+ * В настройки записи переводит RecordingDialog::options.
+ */
+struct RecordingChoice {
+    bool folder = false;    // false - во временный файл, true - в папку архива
+    QString path;           // папка архива
+    int periodMinutes = 60; // новая часть каждые столько минут
+    int partMb = 1024;      // и не больше стольких мегабайт
+    bool ring = false;      // когда место кончается: false - остановить запись, true - удалять старые части
+    int ringGb = 100;       // кольцо: хранить не больше; 0 - без предела
+    int ringDays = 0;       // кольцо: хранить не дольше; 0 - без предела
+    int minFreeGb = 2;      // минимум свободного места - для обоих способов
+};
+
+bool operator==(const RecordingChoice &a, const RecordingChoice &b);
+
+constexpr int kMinPartMb = 1;
+constexpr int kMaxPartMb = 1024 * 1024;
+constexpr int kMaxRingGb = 1000000;
+constexpr int kMaxRingDays = 36500;
+constexpr int kMinFreeGbMin = 1;
+constexpr int kMinFreeGbMax = 100000;
+
+/* Порядок строк в дереве сигналов: как в схеме устройства или по имени. */
+enum class NameSort {
+    Schema,     // как пришло в схеме: устройства по появлению, группы и поля - порядком прошивки
+    Ascending,  // по имени, А -> Я
+    Descending, // по имени, Я -> А
+};
 
 /*
  * Состояние программы между запусками: рабочее пространство последнего сеанса,
@@ -127,9 +179,20 @@ bool operator==(const SourceChoice &a, const SourceChoice &b);
  *           "workspaceDir": "...",
  *           "theme": "dark",                                  // "dark" | "light"
  *           "sources": { "udp": true, "port": 12345, "adapters": ["id"],
- *                        "serial": [ { "port": "COM3", "baud": 115200, "on": true } ] },
- *           "mcp": { "enabled": false, "port": 8765 } }
- * Ключи theme, sources и mcp необязательны: в старых файлах их нет.
+ *                        "serial": [ { "port": "COM3", "baud": 115200, "on": true } ],
+ *                        "reconnect": false },
+ *           "mcp": { "enabled": false, "port": 8765 },
+ *           "export": { "form": "wide", "time": "elapsed", "raw": false,  // form: "wide" | "long"
+ *                       "separator": ";", "decimal": ",", "bom": true, // time: "elapsed" | "wall" | "both"
+ *                       "dir": "..." },
+ *           "signalSort": "schema",                           // "schema" | "asc" | "desc"
+ *           "recording": { "mode": "temp", "folder": "...",   // mode: "temp" | "folder"
+ *                          "periodMin": 60, "partMb": 1024,
+ *                          "limit": "stop", "ringGb": 100,    // limit: "stop" | "ring"
+ *                          "ringDays": 0, "minFreeGb": 2 } }
+ * Ключи theme, sources, sources.reconnect, mcp, export, signalSort и recording
+ * необязательны: в старых файлах их нет. Значения recording вне разумного -
+ * испорченный файл: берётся значение по умолчанию.
  */
 struct Session {
     Workspace workspace;
@@ -141,6 +204,9 @@ struct Session {
     SourceChoice sources;
     bool mcpEnabled = false;       // сервер MCP для агента был включён
     int mcpPort = 8765;            // порт сервера MCP на 127.0.0.1
+    ExportChoice exportChoice;     // как выгружали в CSV в последний раз
+    NameSort signalSort = NameSort::Schema; // порядок строк в дереве сигналов
+    RecordingChoice recording;     // куда пишется захват
 
     /* Ставит path первым в недавних, убирает повтор, обрезает список до kMaxRecent. */
     void touchRecent(const QString &path);

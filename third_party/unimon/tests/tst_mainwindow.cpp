@@ -6,10 +6,14 @@
  * сохраняется снимок окна.
  */
 
+#include "testcapture.h"
 #include "testschema.h"
 
 #include "unimon/engine/engine.h"
+#include "unimon/app/exportdialog.h"
 #include "unimon/app/mainwindow.h"
+#include "unimon/app/recordingdialog.h"
+#include "unimon/io/archivefolder.h"
 #include "unimon/io/serialsource.h"
 #include "unimon/app/markspanel.h"
 #include "unimon/app/plottab.h"
@@ -21,6 +25,8 @@
 #include <QCheckBox>
 #include <QDir>
 #include <QMimeData>
+#include <QDropEvent>
+#include <QUrl>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -34,11 +40,19 @@
 #include <QTreeView>
 #include <QUdpSocket>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QPushButton>
 #include <QTextBrowser>
 #include <QDockWidget>
+#include <QHeaderView>
 #include <QtTest>
 #include <QComboBox>
+#include <QMenu>
+#include <QRadioButton>
+#include <QPointer>
 #include <QTreeWidget>
+
+#include <atomic>
 
 namespace {
 
@@ -110,6 +124,17 @@ QString shownValue(const QAbstractItemModel *model, const QString &path)
 
     return index.sibling(index.row(), um::SignalTreeModel::ColValue).data().toString();
 }
+
+/* Последовательный порт без порта: его можно только открыть и закрыть. */
+class FakePort : public QIODevice
+{
+public:
+    bool isSequential() const override { return true; }
+
+protected:
+    qint64 readData(char *, qint64) override { return 0; }
+    qint64 writeData(const char *, qint64) override { return -1; }
+};
 
 /* "Модуль" 2A: шлёт на порт схему и одну запись CH. */
 struct Module {
@@ -937,6 +962,174 @@ private slots:
         QVERIFY(startAction(window)->isEnabled());
     }
 
+    /*
+     * Флажок переподключения: по умолчанию снят, доступен на ходу, запоминается
+     * вместе с выбором источников. С ним выдернутый порт ждёт, захват идёт, а
+     * строка состояния говорит, что порт ждёт; вернулся - обычная строка.
+     */
+    void autoReconnectOnSourcesPanel()
+    {
+        const auto panel = [](um::MainWindow &w) { return w.findChild<um::SourcesPanel *>(); };
+        const auto reconnect = [](um::MainWindow &w) { return w.findChild<QCheckBox *>(QStringLiteral("autoReconnect")); };
+        const QString name = QStringLiteral("COM43");
+
+        {
+            um::MainWindow window;
+            um::SerialSource *serial = window.engine()->serialSource();
+            std::atomic<bool> present{true};
+            QPointer<QIODevice> current; // только в потоке ввода-вывода
+
+            serial->setOpener([&](const QString &, int, QString *error) -> QIODevice * {
+                if (!present) {
+                    *error = QStringLiteral("порт не найден");
+
+                    return nullptr;
+                }
+
+                auto *device = new FakePort;
+
+                device->open(QIODevice::ReadOnly);
+                current = device;
+
+                return device;
+            });
+
+            /* Переходник выдернули: устройство закрывается само, в потоке ввода-вывода. */
+            const auto pull = [&] {
+                present = false;
+                QMetaObject::invokeMethod(
+                    serial, [&current] {
+                        if (current) {
+                            current->close();
+                        }
+                    },
+                    Qt::BlockingQueuedConnection);
+            };
+
+            QVERIFY(reconnect(window));
+            QVERIFY(!reconnect(window)->isChecked());
+            QVERIFY(!window.engine()->autoReconnect());
+            QVERIFY(!panel(window)->choice().reconnect);
+
+            reconnect(window)->setChecked(true);
+            QVERIFY(window.engine()->autoReconnect());
+            QVERIFY(panel(window)->choice().reconnect);
+
+            window.findChild<QCheckBox *>(QStringLiteral("udpEnabled"))->setChecked(false);
+
+            auto *adapters = window.findChild<QListWidget *>(QStringLiteral("hsrAdapters"));
+
+            for (int i = 0; i < adapters->count(); i++) {
+                adapters->item(i)->setCheckState(Qt::Unchecked);
+            }
+
+            /*
+             * Список и старт - без цикла событий между ними: наблюдатель не успеет
+             * подставить настоящие порты машины. Если подставит позже, порт с
+             * переподключением лишь переоткроется.
+             */
+            panel(window)->applyPorts({um::NetAdapter{name, name + QStringLiteral(" - переходник")}}, QString());
+
+            auto *tree = window.findChild<QTreeWidget *>(QStringLiteral("serialPorts"));
+
+            QCOMPARE(tree->topLevelItem(0)->data(0, Qt::UserRole).toString(), name);
+            tree->topLevelItem(0)->setCheckState(0, Qt::Checked);
+            window.setEraseConfirm([] { return true; });
+            startAction(window)->trigger();
+            QVERIFY(window.engine()->sourcesActive());
+
+            /* Флажок - не выбор источника: на ходу он доступен, а выбор - нет. */
+            QVERIFY(reconnect(window)->isEnabled());
+            QVERIFY(!tree->isEnabled());
+            reconnect(window)->setChecked(false);
+            reconnect(window)->setChecked(true);
+            QVERIFY(window.engine()->sourcesActive());
+            QTRY_COMPARE(panel(window)->statusText(), QStringLiteral("Приём: COM43 115200"));
+
+            pull();
+            QTRY_VERIFY(panel(window)->statusText().contains(QStringLiteral("COM43: ждёт переподключения")));
+            QVERIFY(panel(window)->statusText().startsWith(QStringLiteral("Приём: все источники ждут переподключения")));
+            QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Running);
+            QVERIFY(stopAction(window)->isEnabled());
+
+            present = true;
+            QTRY_COMPARE_WITH_TIMEOUT(panel(window)->statusText(), QStringLiteral("Приём: COM43 115200"), 5000);
+            QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Running);
+
+            /* Выключили, пока порт ждал: порт закрыт, захват остановлен. */
+            pull();
+            QTRY_VERIFY(panel(window)->statusText().contains(QStringLiteral("ждёт переподключения")));
+            reconnect(window)->setChecked(false);
+            QTRY_VERIFY(!window.engine()->sourcesActive());
+            QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Stopped);
+            QVERIFY(!panel(window)->statusText().contains(QStringLiteral("ждёт")));
+            QVERIFY(startAction(window)->isEnabled());
+
+            reconnect(window)->setChecked(true);
+            window.close();
+        }
+
+        {
+            um::MainWindow window;
+
+            QVERIFY(reconnect(window)->isChecked());
+            QVERIFY(window.engine()->autoReconnect());
+            QVERIFY(panel(window)->choice().reconnect);
+            window.close();
+        }
+    }
+
+    /* Щелчок по заголовку имени в дереве сигналов: А-Я, Я-А, как в схеме; выбор переживает перезапуск. */
+    void signalTreeNameSortByHeader()
+    {
+        {
+            um::MainWindow window;
+            auto *tree = window.findChild<QTreeView *>(QStringLiteral("signalTree"));
+            QHeaderView *header = tree->header();
+
+            window.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+            const auto click = [header](const int section) {
+                const QPoint at(header->sectionViewportPosition(section) + 10, header->height() / 2);
+
+                QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier, at);
+            };
+
+            QCOMPARE(window.signalSort(), um::NameSort::Schema);
+            QVERIFY(!header->isSortIndicatorShown());
+
+            click(um::SignalTreeModel::ColName);
+            QCOMPARE(window.signalSort(), um::NameSort::Ascending);
+            QVERIFY(header->isSortIndicatorShown());
+            QCOMPARE(header->sortIndicatorOrder(), Qt::AscendingOrder);
+
+            click(um::SignalTreeModel::ColName);
+            QCOMPARE(window.signalSort(), um::NameSort::Descending);
+            QCOMPARE(header->sortIndicatorOrder(), Qt::DescendingOrder);
+
+            click(um::SignalTreeModel::ColName);
+            QCOMPARE(window.signalSort(), um::NameSort::Schema);
+            QVERIFY(!header->isSortIndicatorShown());
+
+            /* Щелчок по другой колонке порядок не трогает. */
+            click(um::SignalTreeModel::ColType);
+            QCOMPARE(window.signalSort(), um::NameSort::Schema);
+
+            click(um::SignalTreeModel::ColName);
+            window.close();
+        }
+
+        {
+            um::MainWindow window;
+            auto *tree = window.findChild<QTreeView *>(QStringLiteral("signalTree"));
+
+            QCOMPARE(window.signalSort(), um::NameSort::Ascending);
+            QVERIFY(tree->header()->isSortIndicatorShown());
+            window.close();
+        }
+    }
+
     /* Вкладка получает наименьший свободный номер. */
     void plotTabNumbering()
     {
@@ -1126,6 +1319,146 @@ private slots:
         QCOMPARE(w.findChildren<QDialog *>(QStringLiteral("shortcutsDialog")).size(), 1);
     }
 
+    /* Экспорт в CSV: пункт меню, умолчания диалога, пункт в меню графика, запись файла. */
+    void exportToCsv()
+    {
+        um::MainWindow window;
+
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        auto *tree = window.findChild<QTreeView *>(QStringLiteral("signalTree"));
+        QAction *action = window.findChild<QAction *>(QStringLiteral("exportCsvAction"));
+        const QString statePath = QStringLiteral("2A/CH/STATE");
+        const QString adcPath = QStringLiteral("2A/CH/ADC");
+
+        /* Пока захвата нет, выгружать нечего. */
+        QVERIFY(action);
+        QCOMPARE(action->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_E));
+        QVERIFY(!action->isEnabled());
+
+        const quint16 port = freePort();
+        Module module(port);
+
+        window.engine()->startUdp(port);
+        QTRY_VERIFY_WITH_TIMEOUT((module.burst(1), signalByPath(tree->model(), adcPath).isValid()), 5000);
+        QVERIFY(action->isEnabled());
+
+        window.addToPlot({statePath, QStringLiteral("9Z/NO/SUCH"), adcPath});
+
+        /* Диалог модальный: смотрим его, когда он уже показан, и закрываем. */
+        struct Seen {
+            bool shown = false;
+            bool plot = false;
+            bool all = false;
+            bool cursorsEnabled = false;
+            bool treeEnabled = true;
+            QString mode;
+            QStringList paths;
+            um::CsvExportOptions options;
+        };
+
+        const auto inspect = [&window](Seen &seen, const std::function<void(um::ExportDialog *)> &adjust = nullptr) {
+            seen = Seen();
+            QTimer::singleShot(0, &window, [&seen, adjust] {
+                auto *dialog = qobject_cast<um::ExportDialog *>(QApplication::activeModalWidget());
+
+                if (!dialog) {
+                    return;
+                }
+
+                if (adjust) {
+                    adjust(dialog);
+                }
+
+                seen.shown = true;
+                seen.plot = dialog->findChild<QRadioButton *>(QStringLiteral("exportSignalsPlot"))->isChecked();
+                seen.all = dialog->findChild<QRadioButton *>(QStringLiteral("exportRangeAll"))->isChecked();
+                seen.cursorsEnabled = dialog->findChild<QRadioButton *>(QStringLiteral("exportRangeCursors"))->isEnabled();
+                seen.treeEnabled = dialog->findChild<QRadioButton *>(QStringLiteral("exportSignalsTree"))->isEnabled();
+                seen.mode = dialog->findChild<QLabel *>(QStringLiteral("exportTimeMode"))->text();
+                seen.paths = dialog->signalPaths();
+                seen.options = dialog->options();
+                dialog->reject();
+            });
+        };
+
+        /* Умолчания: найденные лучи текущего графика, весь захват; без курсоров участка X1–X2 нет. */
+        Seen seen;
+
+        inspect(seen);
+
+        action->trigger();
+        QVERIFY(seen.shown);
+        QVERIFY(seen.plot);
+        QCOMPARE(seen.paths, QStringList({statePath, adcPath}));
+        QVERIFY(seen.all);
+        QVERIFY(!seen.cursorsEnabled);
+        QVERIFY(!seen.treeEnabled);
+        QVERIFY(seen.mode.contains(QStringLiteral("устройств")));
+        QVERIFY(!seen.options.hasFrom() && !seen.options.hasTo());
+        QVERIFY(seen.options.form == um::CsvForm::Wide);
+        QCOMPARE(seen.options.separator, QChar(QLatin1Char(';')));
+        QCOMPARE(seen.options.decimal, QChar(QLatin1Char(',')));
+        QVERIFY(seen.options.bom);
+
+        /* С курсорами - участок X1–X2; режим времени - как на графике. Тот же диалог - из меню графика. */
+        um::WaveformView *view = window.currentPlot()->view();
+
+        view->placeCursorAt(0, 3000);
+        view->placeCursorAt(1, 1000);
+        view->setTimeMode(um::TimeMode::Pc);
+        tree->selectionModel()->select(signalByPath(tree->model(), adcPath), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+
+        std::unique_ptr<QMenu> menu(view->createPlotMenu(QPoint(view->width() / 2, 10), false));
+        QAction *plotExport = menu->findChild<QAction *>(QStringLiteral("plotMenuExport"));
+
+        QVERIFY(plotExport && plotExport->isEnabled());
+        inspect(seen, [](um::ExportDialog *dialog) {
+            dialog->setRange(um::ExportDialog::Range::Cursors);
+            dialog->setScope(um::ExportDialog::Scope::Tree);
+        });
+        plotExport->trigger();
+        QVERIFY(seen.shown);
+        QVERIFY(seen.cursorsEnabled);
+        QVERIFY(seen.treeEnabled);
+        QCOMPARE(seen.paths, QStringList({adcPath}));
+        QCOMPARE(seen.options.from, um::TimeUs(1000));
+        QCOMPARE(seen.options.to, um::TimeUs(3000));
+        QVERIFY(seen.options.timeMode == um::TimeMode::Pc);
+        QVERIFY(seen.mode.contains(QStringLiteral("ПК")));
+
+        /* Запись идёт и на ходу захвата: выгружается принятое к этому моменту. */
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("опыт.csv"));
+        um::CsvExportOptions options;
+        QString error;
+
+        options.signalPaths = QStringList({statePath, adcPath});
+        QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Running);
+        QVERIFY2(window.exportCsvFile(path, options, &error), qPrintable(error));
+
+        QFile file(path);
+
+        QVERIFY(file.open(QIODevice::ReadOnly));
+
+        const QList<QByteArray> lines = file.readAll().split('\n');
+
+        QCOMPARE(lines.first(), QByteArray("\xEF\xBB\xBF" "time, s;2A/CH/STATE;2A/CH/ADC\r"));
+        QVERIFY(lines.size() >= 3);
+        QVERIFY(lines.at(1).endsWith(";recv;100\r"));
+        file.close();
+
+        /* Ошибка записи - текст для окна, файла нет. */
+        QVERIFY(!window.exportCsvFile(dir.filePath(QStringLiteral("нет/out.csv")), options, &error));
+        QVERIFY(!error.isEmpty());
+
+        window.engine()->stopUdp();
+        QVERIFY(action->isEnabled());
+        window.engine()->clearCapture();
+        QVERIFY(!action->isEnabled());
+    }
+
     void marksAndAgentServerAreWiredIntoWindow()
     {
         um::MainWindow w;
@@ -1154,7 +1487,7 @@ private slots:
 
         const int id = w.engine()->marks()->add(mark);
 
-        QCOMPARE(first->view()->bookmarks().size(), 1);
+        QCOMPARE(first->view()->marks()->marks().size(), 1);
 
         /* Строка в панели переносит текущий график к метке. */
         second->view()->setFollow(false);
@@ -1345,6 +1678,288 @@ private slots:
             baud(window, b)->setCurrentText(QStringLiteral("115200"));
             window.close();
         }
+    }
+
+    void severalCaptureFilesOpenAsOne()
+    {
+        using testcapture::kSec;
+        using testcapture::kWall;
+        using testcapture::writeCapture;
+
+        QTemporaryDir dir;
+        const QString a = dir.filePath(QStringLiteral("run_14.umrec"));
+        const QString b = dir.filePath(QStringLiteral("run_15.umrec"));
+        const QString c = dir.filePath(QStringLiteral("run_16.umrec"));
+        testcapture::Stream stream;
+        QString error;
+
+        /* Архив, нарезанный по часам: три файла подряд, схема только в первом. */
+        QVERIFY(writeCapture(a, 5 * kSec, kWall, stream.schema(5 * kSec, kSec) + stream.data(5 * kSec, 15 * kSec, kSec)));
+        QVERIFY(writeCapture(b, 15 * kSec, kWall + 10000, stream.data(15 * kSec, 25 * kSec, 11 * kSec)));
+        QVERIFY(writeCapture(c, 25 * kSec, kWall + 20000, stream.data(25 * kSec, 35 * kSec, 21 * kSec)));
+
+        um::MainWindow window;
+
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        auto *tree = window.findChild<QTreeView *>(QStringLiteral("signalTree"));
+        auto *state = window.findChild<QLabel *>(QStringLiteral("captureState"));
+
+        QVERIFY(state);
+
+        QVERIFY2(window.openCaptureFiles({b, a}, &error), qPrintable(error));
+        QCOMPARE(window.engine()->captureFiles(), QStringList({a, b}));
+        QVERIFY2(window.windowTitle().endsWith(QStringLiteral(" — run_14.umrec + 1 файл")), qPrintable(window.windowTitle()));
+        QVERIFY2(state->text().startsWith(QStringLiteral("Захват из 2 файлов · ")), qPrintable(state->text()));
+        QVERIFY(signalByPath(tree->model(), testcapture::kAdc).isValid());
+
+        /* Перетащили три файла - открылись одним захватом. */
+        QMimeData mime;
+
+        mime.setUrls({QUrl::fromLocalFile(c), QUrl::fromLocalFile(a), QUrl::fromLocalFile(b)});
+
+        QDragEnterEvent enter(QPoint(50, 50), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+
+        QApplication::sendEvent(&window, &enter);
+        QVERIFY(enter.isAccepted());
+
+        QDropEvent drop(QPointF(50, 50), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+
+        QApplication::sendEvent(&window, &drop);
+        QTRY_COMPARE(window.engine()->captureFiles(), QStringList({a, b, c}));
+        QVERIFY2(window.windowTitle().endsWith(QStringLiteral(" — run_14.umrec + 2 файла")), qPrintable(window.windowTitle()));
+        QCOMPARE(window.engine()->registry()->now(), 29 * kSec + 9 * testcapture::kStep);
+
+        /* Один файл - как прежде. */
+        QVERIFY2(window.openCaptureFile(c, &error), qPrintable(error));
+        QVERIFY2(window.windowTitle().endsWith(QStringLiteral(" — run_16.umrec")), qPrintable(window.windowTitle()));
+        QVERIFY2(state->text().startsWith(QStringLiteral("Захват из файла · ")), qPrintable(state->text()));
+
+        window.close();
+    }
+
+    /* Диалог "Запись захвата": умолчания, папка и кольцо, перевод в настройки записи. */
+    void recordingDialogFields()
+    {
+        um::RecordingDialog dialog{um::RecordingChoice()};
+        auto *temp = dialog.findChild<QRadioButton *>(QStringLiteral("recordTemp"));
+        auto *folder = dialog.findChild<QRadioButton *>(QStringLiteral("recordFolder"));
+        auto *path = dialog.findChild<QLineEdit *>(QStringLiteral("recordFolderPath"));
+        auto *period = dialog.findChild<QComboBox *>(QStringLiteral("recordPeriod"));
+        auto *partMb = dialog.findChild<QSpinBox *>(QStringLiteral("recordPartMb"));
+        auto *ring = dialog.findChild<QRadioButton *>(QStringLiteral("recordLimitRing"));
+        auto *stop = dialog.findChild<QRadioButton *>(QStringLiteral("recordLimitStop"));
+        auto *ringGb = dialog.findChild<QSpinBox *>(QStringLiteral("recordRingGb"));
+        auto *ringDays = dialog.findChild<QSpinBox *>(QStringLiteral("recordRingDays"));
+        auto *minFree = dialog.findChild<QSpinBox *>(QStringLiteral("recordMinFreeGb"));
+        auto *buttons = dialog.findChild<QDialogButtonBox *>();
+
+        QVERIFY(temp && folder && path && period && partMb && ring && stop && ringGb && ringDays && minFree && buttons);
+
+        /* По умолчанию - временный файл, как раньше. */
+        QVERIFY(temp->isChecked());
+        QVERIFY(!path->isEnabled());
+        QCOMPARE(period->currentData().toInt(), 60);
+        QCOMPARE(partMb->value(), 1024);
+        QVERIFY(stop->isChecked());
+        QCOMPARE(ringGb->value(), 100);
+        QCOMPARE(ringDays->value(), 0);
+        QCOMPARE(minFree->value(), 2);
+        QVERIFY(dialog.choice() == um::RecordingChoice());
+
+        /* В папку без папки - нельзя. */
+        folder->setChecked(true);
+        QVERIFY(path->isEnabled());
+        QVERIFY(!ringGb->isEnabled());
+        QVERIFY(!buttons->button(QDialogButtonBox::Ok)->isEnabled());
+
+        path->setText(QDir::toNativeSeparators(QStringLiteral("D:/arch")));
+        period->setCurrentIndex(period->findData(15));
+        partMb->setValue(256);
+        ring->setChecked(true);
+        QVERIFY(ringGb->isEnabled() && ringDays->isEnabled());
+        ringGb->setValue(500);
+        ringDays->setValue(30);
+        minFree->setValue(5);
+        QVERIFY(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+
+        const um::RecordingChoice c = dialog.choice();
+
+        QVERIFY(c.folder && c.ring);
+        QCOMPARE(c.path, QStringLiteral("D:/arch"));
+        QCOMPARE(c.periodMinutes, 15);
+
+        const um::ArchiveFolderOptions o = um::RecordingDialog::options(c);
+
+        QCOMPARE(o.folder, QStringLiteral("D:/arch"));
+        QCOMPARE(o.prefix, QStringLiteral("unimon"));
+        QCOMPARE(o.partSeconds, 15 * 60);
+        QCOMPARE(o.maxPartBytes, 256LL * 1024 * 1024);
+        QVERIFY(o.limit == um::ArchiveLimit::Ring);
+        QCOMPARE(o.ringMaxBytes, 500 * um::kGiB);
+        QCOMPARE(o.ringMaxDays, 30);
+        QCOMPARE(o.minFreeBytes, 5 * um::kGiB);
+        QCOMPARE(o.warnFreeBytes, 10 * um::kGiB);
+
+        /* Выбор из сеанса открывается как был. */
+        um::RecordingDialog again(c);
+
+        QVERIFY(again.choice() == c);
+    }
+
+    /* Запись в папку архива: части, строка состояния, "сохранить" закрыто, ничего не спрашивается, выбор помнится. */
+    void recordingToArchiveFolder()
+    {
+        QTemporaryDir dir;
+        const QString folder = dir.filePath(QStringLiteral("arch"));
+        um::RecordingChoice choice;
+        QString error;
+
+        choice.folder = true;
+        choice.path = folder;
+
+        {
+            um::MainWindow window;
+            bool asked = false;
+
+            window.setEraseConfirm([&asked] {
+                asked = true;
+                return true;
+            });
+            window.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+            auto *recording = window.findChild<QAction *>(QStringLiteral("recordingAction"));
+            auto *openFolder = window.findChild<QAction *>(QStringLiteral("openArchiveFolderAction"));
+            auto *archive = window.findChild<QLabel *>(QStringLiteral("archiveState"));
+            auto *state = window.findChild<QLabel *>(QStringLiteral("captureState"));
+            auto *bar = window.findChild<QToolBar *>(QStringLiteral("captureToolBar"));
+            QAction *save = nullptr;
+
+            for (QAction *a : bar->actions()) {
+                if (a->toolTip().startsWith(QStringLiteral("Сохранить захват"))) {
+                    save = a;
+                }
+            }
+
+            QVERIFY(recording && openFolder && archive && state && save);
+            QVERIFY(recording->isEnabled());
+            QVERIFY(window.recordingChoice() == um::RecordingChoice());
+            QVERIFY2(window.setRecordingChoice(choice, &error), qPrintable(error));
+            QVERIFY(window.engine()->recordMode() == um::Engine::RecordMode::Folder);
+
+            const quint16 port = freePort();
+
+            window.findChild<QSpinBox *>(QStringLiteral("udpPort"))->setValue(port);
+            startAction(window)->trigger();
+            QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Running);
+            QVERIFY(window.engine()->isFolderCapture());
+
+            Module module(port);
+
+            module.burst(1);
+            QTRY_VERIFY(window.engine()->ingest()->totals().datagrams > 0);
+
+            /* Строка состояния - про архив; сохранять нечего; куда писать - не меняется на ходу. */
+            QTRY_VERIFY2(archive->text().startsWith(QStringLiteral("Архив: %1 · часть ").arg(QDir::toNativeSeparators(QDir(folder).absolutePath()))),
+                         qPrintable(archive->text()));
+            QVERIFY2(archive->text().contains(QStringLiteral(" · 1 часть · ")), qPrintable(archive->text()));
+            QVERIFY2(archive->text().contains(QStringLiteral(" · свободно ")), qPrintable(archive->text()));
+            QVERIFY(archive->isVisible());
+            QVERIFY(!save->isEnabled());
+            QVERIFY2(save->toolTip().contains(QStringLiteral("уже записан в папку архива")), qPrintable(save->toolTip()));
+            QVERIFY(!recording->isEnabled());
+            QVERIFY(!window.setRecordingChoice(um::RecordingChoice(), &error));
+            QVERIFY2(state->text().contains(QStringLiteral("в папке архива")), qPrintable(state->text()));
+
+            /* Метка ложится в файл меток части. */
+            um::Mark mark;
+
+            mark.start = window.engine()->registry()->now();
+            mark.text = QStringLiteral("здесь");
+            window.engine()->marks()->add(mark);
+
+            const QStringList parts = um::archiveParts(folder);
+
+            QCOMPARE(parts.size(), 1);
+            QVERIFY(QFileInfo::exists(um::MarkStore::markFileFor(parts.first())));
+
+            /* Новый захват не спрашивает о сохранении: данные уже в папке. */
+            QVERIFY(window.confirmErase());
+            QVERIFY(!asked);
+
+            stopAction(window)->trigger();
+            QVERIFY(recording->isEnabled());
+            QVERIFY(!save->isEnabled());
+            QTRY_VERIFY(archive->text().isEmpty());
+            QVERIFY(window.confirmErase());
+            QVERIFY(!asked);
+
+            /* Папку открывают одним захватом. */
+            QVERIFY2(window.openArchiveFolder(folder, QString(), &error), qPrintable(error));
+            QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::File);
+            QCOMPARE(window.engine()->captureFiles(), parts);
+            QCOMPARE(window.engine()->marks()->marks().size(), 1);
+            QVERIFY(save->isEnabled());
+
+            QVERIFY(!window.openArchiveFolder(dir.path(), QString(), &error));
+            QVERIFY2(error.contains(QStringLiteral("нет частей архива")), qPrintable(error));
+
+            window.close();
+        }
+
+        /* Выбор пережил перезапуск. */
+        um::Session session;
+
+        QVERIFY(um::Session::load(um::Session::defaultPath(), session));
+        QVERIFY(session.recording == choice);
+
+        um::MainWindow again;
+
+        QVERIFY(again.recordingChoice() == choice);
+        QVERIFY(again.engine()->recordMode() == um::Engine::RecordMode::Folder);
+        QCOMPARE(again.engine()->recordOptions().folder, folder);
+    }
+
+    /* Временный файл: мало места - предупреждение в строке состояния; меньше минимума - запись остановлена. */
+    void tempFileSpaceGuardInStatusBar()
+    {
+        std::atomic<qint64> free(3 * um::kGiB);
+        um::MainWindow window;
+
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        window.engine()->configureArchive([&free](um::ArchiveFolder *archive) {
+            archive->setPollIntervalMs(0);
+            archive->setFreeSpaceQuery([&free](const QString &) { return free.load(); });
+        });
+
+        auto *archive = window.findChild<QLabel *>(QStringLiteral("archiveState"));
+        auto *state = window.findChild<QLabel *>(QStringLiteral("captureState"));
+        const quint16 port = freePort();
+
+        window.findChild<QSpinBox *>(QStringLiteral("udpPort"))->setValue(port);
+        startAction(window)->trigger();
+        QVERIFY(!window.engine()->isFolderCapture());
+
+        /* По умолчанию минимум 2 ГБ, предупреждение - при 7 ГБ. */
+        QTRY_VERIFY2(archive->text().startsWith(QStringLiteral("Мало места для временного файла захвата: свободно 3 ГБ")),
+                     qPrintable(archive->text()));
+        QVERIFY(archive->text().contains(QStringLiteral("запись остановится при 2 ГБ")));
+
+        free = um::kGiB;
+        window.engine()->configureArchive([](um::ArchiveFolder *a) { a->poll(); });
+        QTRY_VERIFY(!window.engine()->recordError().isEmpty());
+        QTRY_VERIFY2(state->text().contains(QStringLiteral("на диск не пишется, сохранить захват не получится: на диске")),
+                     qPrintable(state->text()));
+        QVERIFY(state->text().contains(QStringLiteral("запись остановлена")));
+        QVERIFY(window.engine()->captureState() == um::Engine::CaptureState::Running);
+        QTRY_VERIFY(archive->text().isEmpty());
+
+        stopAction(window)->trigger();
+        window.setEraseConfirm([] { return true; });
+        window.close();
     }
 };
 

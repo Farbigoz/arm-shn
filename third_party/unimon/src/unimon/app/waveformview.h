@@ -38,20 +38,13 @@
  * между курсорами. Смены считаются по номерам отсчётов (в истории хранятся только
  * смены), поэтому повтор того же значения после разрыва приёма тоже считается.
  *
- * Группировка (setGrouped): лучи одного устройства (первая часть пути до "/") идут
- * подряд под строкой-заголовком, группы - в порядке первого луча устройства, внутри
- * группы - в порядке traceConfigs(); сам список лучей группировка не переставляет.
- * Заголовок сворачивает группу щелчком. Перестановка мышью при группировке не
- * выводит луч из его группы. Если все лучи с одного устройства или включена
- * группировка, имена пишутся без устройства, полный путь - в подсказке.
- *
- * Свои группы (addGroup, setTraceGroup): именованные заголовки, под которые лучи
- * раскладывает пользователь. Лучи вне групп стоят сверху, ниже - группы в порядке
- * groups(), в том числе пустые. Список лучей держится в том же порядке, что и на
- * экране: смена группы луча переставляет его в traceConfigs(). Луч, брошенный на
- * заголовок, уходит в эту группу; брошенный на луч - встаёт рядом с ним и берёт
- * его группу; брошенный ниже всего списка - выходит из группы. Пока включена
- * группировка по устройствам, свои группы не показываются, но и не теряются.
+ * Лучи, группы и выбор хранит TraceLayout (там же правила группировки по устройствам,
+ * setGrouped, и своих групп, addGroup и setTraceGroup), окно по времени и разметку
+ * шкалы - TimeAxis; виджет рисует их и переводит в пиксели. Заголовок группы
+ * сворачивает её щелчком. Перестановка мышью при группировке по устройствам не
+ * выводит луч из его группы. При своих группах луч, брошенный на заголовок, уходит
+ * в эту группу; брошенный на луч - встаёт рядом с ним и берёт его группу; брошенный
+ * ниже всего списка - выходит из группы. У имени без устройства полный путь - в подсказке.
  *
  * Закладки - отметки на оси времени с подписью; относятся к захвату и, как курсоры,
  * снимаются при сбросе реестра.
@@ -59,16 +52,23 @@
  * Тема (setDarkTheme): тёмная, как у логического анализатора (по умолчанию), или
  * светлая; у светлой свои цвета лучей и состояний, темнее, чтобы читались на белом.
  *
- * Шкала подписывается либо временем от начала захвата, либо реальным временем
- * (время суток по часам ПК); в обоих случаях деления стоят на круглых значениях
- * того, что подписано. Деление на полночь в реальном времени подписано датой, а
- * в строке статуса дата пишется, когда окно или захват переходят через полночь.
- * Если начало захвата по часам ПК неизвестно, шкала рисуется как "от начала
- * захвата" с пометкой, хотя wallClock() остаётся включённым. Масштаб для надписи
- * над графиком (scaleText) - цена деления, то есть шаг подписанных делений, и
- * ширина окна; при каждом его изменении приходит scaleChanged. В виде "состояние"
- * у enum-сигналов цвет полосы зависит от значения, а не от луча: одно значение -
- * один цвет на всех лучах.
+ * Подписи шкалы (от начала захвата или реальное время) - см. TimeAxis. Если начало
+ * захвата по часам ПК неизвестно, шкала рисуется как "от начала захвата" с пометкой,
+ * хотя wallClock() остаётся включённым. При каждом изменении scaleText() приходит
+ * scaleChanged. В виде "состояние" у enum-сигналов цвет полосы зависит от значения,
+ * а не от луча: одно значение - один цвет на всех лучах.
+ *
+ * Большой архив, открытый по участкам (setArchive, ArchiveView): реестр - очертание
+ * архива (лучи, разрывы приёма и перезапуски за весь период), отсчёты - из архива.
+ * На отдалении луч рисуется по сводке (огибающая мин-макс у кривой, полосы по
+ * значению на конец интервала у состояний; участок по сводке чуть подкрашен, в
+ * углу графика - "сводка по ..."), а когда окно сужается до ArchiveView::detailSpanUs(),
+ * вокруг него в фоне грузится подробный участок, и в его пределах луч рисуется
+ * точно, как у захвата в памяти ("загрузка участка…" в углу, пока он грузится).
+ * Значения у имени, под указателем и в измерении - точные в участке; по сводке
+ * значение без смен в интервале точное, со сменами - размах или "было → стало",
+ * число смен между курсорами - примерное (по минутам индекса). Переход к смене
+ * (стрелки) работает по всему архиву, поиск значения - в пределах участка.
  *
  * Время берётся из реестра (Registry::now): ось отсчитывается от начала захвата.
  * При слежении окно не уходит левее нуля: захват начинается с окна [0, ширина],
@@ -81,7 +81,10 @@
  * путями, курсоры снимаются.
  */
 
+#include "unimon/app/timeaxis.h"
 #include "unimon/app/traceconfig.h"
+#include "unimon/app/tracelayout.h"
+#include "unimon/app/valuequery.h"
 #include "unimon/core/registry.h"
 #include "unimon/core/timeformat.h"
 #include "unimon/core/marks.h"
@@ -92,63 +95,25 @@
 #include <QLine>
 #include <QPointer>
 #include <QRect>
-#include <QSet>
 #include <QStringList>
 #include <QVector>
 #include <QWidget>
 
 class QDialog;
 class QMenu;
+class QPainter;
 class QScrollBar;
 class QTimer;
 
 namespace um {
+
+class ArchiveView;
 
 /* Цвет полосы состояния по значению enum: 0 - приглушённый серый, остальные из палитры по кругу. */
 QColor stateValueColor(qint64 value);
 
 /* То же для темы графика: у светлой свой ряд цветов, темнее. stateValueColor(v) - тёмная тема. */
 QColor stateValueColor(qint64 value, bool dark);
-
-/*
- * Условие поиска по значению луча. Какие поля работают, зависит от вида сигнала:
- * enum - Equal и NotEqual с code; строка - Contains с text (без учёта регистра);
- * остальные - Equal, NotEqual, Less, Greater с number в показываемых единицах
- * (с масштабом и смещением, как Registry::toNumber).
- */
-struct ValueQuery {
-    enum class Op {
-        Equal,
-        NotEqual,
-        Less,
-        Greater,
-        Contains,
-    };
-
-    Op op = Op::Equal;
-    double number = 0.0;
-    qint64 code = 0;
-    QString text;
-};
-
-/* Выполнено ли условие для сохранённого значения value сигнала signal. */
-bool valueMatches(const SignalInfo &signal, const ValueQuery &query, qint64 value);
-
-/*
- * Поиск начала отрезка, где условие выполнено. Начало отрезка - отсчёт, на котором
- * условие стало выполняться: первый отсчёт сигнала или эпохи устройства, либо
- * отсчёт после невыполненного. forward - первое такое начало позже from (не раньше,
- * если inclusive), иначе - последнее раньше from (не позже, если inclusive).
- * Проход по отсчётам линейный: это ответ на действие пользователя, а не кадр.
- */
-bool findValueStart(const TraceReader &reader, const SignalInfo &signal, const ValueQuery &query, TimeUs from,
-                    bool forward, bool inclusive, TimeUs &found);
-
-/* Метка-точка в прежнем виде: момент и подпись. Сами метки лежат в MarkStore, см. WaveformView::marks(). */
-struct Bookmark {
-    TimeUs time = 0;
-    QString label;
-};
 
 /*
  * Где пишется подпись полосы box в видимой части visible: от левого края видимого
@@ -175,7 +140,7 @@ public:
     /* Убирает луч с таким путём, если он есть. */
     void removeSignal(const QString &path);
 
-    int traceCount() const { return m_traces.size(); }
+    int traceCount() const { return m_layout.count(); }
     QStringList tracePaths() const;
 
     /* Лучи сверху вниз. */
@@ -188,7 +153,7 @@ public:
     void setTraceConfigs(const QVector<TraceConfig> &configs);
 
     /* false, пока сигнала с таким путём нет в реестре. */
-    bool traceResolved(int row) const { return m_traces[row].signal >= 0; }
+    bool traceResolved(int row) const { return m_layout.trace(row).signal >= 0; }
 
     /* Подпись значения луча рядом с именем: под указателем, иначе в X1, иначе на правом краю окна. */
     QString traceValueText(int row);
@@ -200,7 +165,7 @@ public:
     QString hoverValueText();
 
     /* Выбранный луч или -1. Когда выбрано несколько - тот, по которому щёлкнули последним. */
-    int selectedTrace() const { return m_selected; }
+    int selectedTrace() const { return m_layout.selected(); }
 
     /*
      * Все выбранные лучи по возрастанию номера (только те, что на экране, не в свёрнутой
@@ -219,9 +184,9 @@ public:
     int nameWidthSetting() const { return m_nameWidth; }
     void setNameWidth(int width);
 
-    TraceStyle traceStyle(int row) const { return m_traces[row].style; }
+    TraceStyle traceStyle(int row) const { return m_layout.trace(row).style; }
     void setTraceStyle(int row, TraceStyle style);
-    int traceColor(const int row) const { return m_traces[row].color; }
+    int traceColor(const int row) const { return m_layout.trace(row).color; }
 
     TimeMode timeMode() const { return m_mode; }
     void setTimeMode(TimeMode mode);
@@ -246,8 +211,8 @@ public:
     bool follow() const { return m_follow; }
     void setFollow(bool on);
 
-    TimeUs viewStart() const { return m_viewStart; }
-    TimeUs viewSpan() const { return m_viewSpan; }
+    TimeUs viewStart() const { return m_axis.start(); }
+    TimeUs viewSpan() const { return m_axis.span(); }
     void setView(TimeUs start, TimeUs span);
 
     /* Меняет ширину окна, не трогая слежение: без него начало окна остаётся на месте. */
@@ -292,7 +257,7 @@ public:
     bool findValue(int row, const ValueQuery &query, bool forward);
 
     /* Группировка лучей по устройству. */
-    bool grouped() const { return m_grouped; }
+    bool grouped() const { return m_layout.grouped(); }
     void setGrouped(bool on);
 
     /*
@@ -300,7 +265,7 @@ public:
      * по краям, имена не повторяются. addGroup и renameGroup возвращают false, если
      * имя пустое или занято (renameGroup - и если группы from нет).
      */
-    QStringList groups() const { return m_userGroups; }
+    QStringList groups() const { return m_layout.groups(); }
     bool addGroup(const QString &name);
     bool renameGroup(const QString &from, const QString &to);
 
@@ -319,7 +284,7 @@ public:
     void setGroupConfigs(const QVector<GroupConfig> &groups);
 
     /* Свёрнута ли группа: своя - по имени, при группировке по устройствам - по устройству (первая часть пути). */
-    bool groupCollapsed(const QString &group) const { return m_collapsed.contains(group); }
+    bool groupCollapsed(const QString &group) const { return m_layout.groupCollapsed(group); }
     void setGroupCollapsed(const QString &group, bool collapsed);
 
     /* Строка заголовка группы на экране; пустой прямоугольник, если такого заголовка сейчас нет. */
@@ -357,25 +322,17 @@ public:
 
     /*
      * Меню правой кнопки по графику в точке pos: курсоры X1 и X2 сюда, метка-точка,
-     * метка-интервал между курсорами, ссылка на момент. Меню принадлежит вызвавшему.
-     * Действия названы: plotMenuX1, plotMenuX2, plotMenuPoint, plotMenuInterval,
-     * plotMenuCopy, plotMenuClearCursors.
+     * метка-интервал между курсорами, ссылка на момент, экспорт в CSV. Меню
+     * принадлежит вызвавшему. Действия названы: plotMenuX1, plotMenuX2, plotMenuPoint,
+     * plotMenuInterval, plotMenuCopy, plotMenuExport, plotMenuClearCursors.
      */
     QMenu *createPlotMenu(const QPoint &pos, bool snap);
-
-    /* Метки как точки в прежнем виде, по возрастанию времени: номер в списке - номер в marks()->marks(). */
-    QVector<Bookmark> bookmarks() const;
-
-    /* Добавляет метку-точку без сигнала; возвращает её номер в bookmarks(). */
-    int addBookmark(TimeUs time, const QString &label);
-    void removeBookmark(int index);
-    void renameBookmark(int index, const QString &label);
 
     /*
      * Окно - серединой на ближайшую метку правее (forward) или левее середины
      * окна, слежение выключается. false, если такой метки нет. Скрытые метки пропускаются.
      */
-    bool gotoBookmark(bool forward);
+    bool gotoMark(bool forward);
 
     /* Тема графика: true - тёмная (по умолчанию), false - светлая. */
     bool darkTheme() const { return m_dark; }
@@ -384,17 +341,35 @@ public:
     /* Справка по управлению графиком для пользователя: все клавиши и действия мыши. */
     static QString helpText();
 
+    /* Большой архив по участкам (см. описание выше); nullptr - графики рисуют реестр. Объект общий для графиков. */
+    void setArchive(ArchiveView *archive);
+    ArchiveView *archive() const;
+
+    /*
+     * Отрезки луча row в текущем окне - то, что рисуется: отсчёты реестра (у архива -
+     * участка) или сводка архива. Пусто, если сигнала нет.
+     */
+    QVector<TraceRun> traceRuns(int row);
+
+    /* Надпись в углу графика архива: "сводка по 1 мин", "загрузка участка…"; пусто - всё окно подробно или архива нет. */
+    QString archiveBadgeText() const;
+
+    /* Разрешение сводки архива в текущем окне (кратно минуте индекса); 0 - архива нет. */
+    TimeUs archiveResolution() const;
+
 signals:
     void followChanged(bool on);
     void statusChanged(const QString &text);
     void tracesChanged();
-    void bookmarksChanged();
 
     /* Метку выбрали на графике (щелчок по флажку): список меток выделяет её у себя. */
     void markActivated(int id);
 
     /* Изменился scaleText(): масштаб, ширина графика или вид подписей шкалы. */
     void scaleChanged(const QString &text);
+
+    /* Из меню графика попросили экспорт в CSV: диалог показывает окно программы. */
+    void exportRequested();
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -414,138 +389,77 @@ protected:
     void dropEvent(QDropEvent *event) override;
 
 private:
-    struct Trace {
-        QString path;
-        int signal = -1; // номер в реестре или -1, пока сигнал не появился
-        int color = 0;   // номер цвета: закреплён за лучом и не меняется при перестановках
-        TraceStyle style = TraceStyle::Auto;
-        QString group; // своя группа; пусто - вне групп
+    using Trace = TraceLayout::Trace;
+    using RowItem = TraceLayout::RowItem;
 
-        /* Имя, укороченное под ширину elidedWidth: пересчитывается, только когда ширина или вид имени изменились. */
-        QString elidedName;
-        int elidedWidth = -1;
-        bool elidedShort = false;
-
-        /* Измерение между курсорами: считается заново, только когда изменилось что-то из ключа. */
-        TimeUs measureFrom = 0;
-        TimeUs measureTo = 0;
-        quint64 measureRevision = 0;
-        TimeUs measureSpanEnd = 0;
-        TimeMode measureMode = TimeMode::Device;
-        int measureSignal = -1;
-        bool measureValid = false;
-        bool known1 = false;
-        bool known2 = false;
-        qint64 value1 = 0;
-        qint64 value2 = 0;
-        int changes = 0;
-    };
-
-    /* Строка списка: луч (trace >= 0) или заголовок группы (group >= 0). top - от начала списка, без прокрутки. */
-    struct RowItem {
-        int trace = -1;
-        int group = -1;
-        int top = 0;
-        int height = 0;
-    };
-
+    /* Цвета темы, флажки меток и кадр архива: waveformview_p.h. */
     struct Colors;
+    struct Flag;
+    struct ArchiveFrame;
 
-    /* Разметка шкалы в "времени подписи" t + offset: offset = 0, кроме режима реального времени. */
-    struct RulerScale {
-        AxisTicks ticks;
-        TimeUs offset = 0;
-        bool valid = false;
-    };
-
+    /* waveformview.cpp: кадры, окно, строки на экране, полосы прокрутки, статус. */
     void tick();
     void followTo(TimeUs now);
     void onAboutToReset();
-    bool rowVisible(int row) const;
+    void resolve(int signalId);
+    void zoomAround(TimeUs anchor, double factor);
+    void groupsChanged();
+    void setGroupOfPaths(const QStringList &paths, const QString &group);
+    void removeSelected();
 
     QRect plotRect() const;
     double timeToX(TimeUs t) const;
     TimeUs xToTime(int x) const;
     TimeUs usPerPixel() const;
 
-    int rowHeight(const Trace &trace) const;
-
-    /* Строки списка сверху вниз; пересчитываются после invalidateRows() (и в начале каждого кадра). */
-    const QVector<RowItem> &rowItems() const;
-    void invalidateRows();
-    static QString deviceOf(const QString &path);
-
-    /* По чему луч попадает под заголовок: устройство при группировке по устройствам, иначе своя группа. */
-    QString groupKey(const Trace &trace) const;
-
-    /* Свои группы показываются: группировка по устройствам выключена и хоть одна группа есть. */
-    bool userGroupsShown() const { return !m_grouped && !m_userGroups.isEmpty(); }
-
-    /* Ставит лучи в порядок экрана: вне групп, затем по группам; внутри порядок прежний. Выбор едет с лучом. */
-    void normalizeTraces();
-    void groupsChanged();
-    void promptNewGroup(const QStringList &paths);
-    void setGroupOfPaths(const QStringList &paths, const QString &group);
-
-    bool isSelected(int row) const;
-    void selectOnly(int row);
-    void removeSelected();
-
-    /* Лучи, которые поедут за взятым: все выбранные, если взят один из них, иначе он один. */
-    QVector<int> dragRows(int row) const;
-    bool nearNameBorder(const QPoint &pos) const;
-    void showGroupMenu(int group, const QPoint &globalPos);
-    void finishGroupDrop();
-    bool shortNames() const;
-    QString displayName(const Trace &trace) const;
-
-    /* Верх строки луча на экране; для луча в свёрнутой группе - false. */
-    bool rowShown(int row) const;
+    /* Верх строки луча на экране; луч в свёрнутой группе считается ниже всего списка. */
     int rowTop(int row) const;
+    bool rowVisible(int row) const;
     int rowAt(int y) const;
     int headerAt(int y) const;
-    int contentHeight() const;
     void updateScrollBar();
     void updateHScroll();
     void onHScroll(int value);
     void onHScrollAction(int action);
-    void cancelDrags();
 
-    /* Перестановка лучей мышью за имя: места вставки - среди строк dragCandidates(). */
-    QVector<int> dragCandidates() const;
+    LabelClock labelClock() const;
+    RulerScale rulerScale() const;
+    QString statusTime(TimeUs t, TimeUs step) const;
+    void updateScale();
+    void updateStatus();
+    void setHint(const QString &text);
+
+    /* waveforminput.cpp: мышь и клавиатура. */
+    bool nearNameBorder(const QPoint &pos) const;
+    int cursorAt(const QPoint &pos) const;
+    void setResizeCursor(bool on);
+    void placeCursor(int index, int x, bool snap);
+    void cancelDrags();
+    void finishSelection(int x);
+
+    /* Перестановка лучей мышью за имя: места вставки - среди строк TraceLayout::dragCandidates(). */
     int insertionAt(int y) const;
     int insertionY(int index) const;
     void moveRowDrag(int y);
     void finishRowDrag();
+    void finishGroupDrop();
     void cancelRowDrag();
     void autoScrollRows();
-    void updateScale();
 
-    bool wallActive() const;
-    bool crossesMidnight() const;
-    QString wallDate(TimeUs t) const;
-    QString tickLabel(TimeUs u, TimeUs majorStep) const;
+    /* waveformmenus.cpp: меню и диалоги. */
+    void showTraceMenu(int row, const QPoint &globalPos);
+    void showGroupMenu(int group, const QPoint &globalPos);
+    void showFindDialog(int row);
+    void promptNewGroup(const QStringList &paths);
+    void promptPointMark(TimeUs time);
+    void promptPointMark(TimeUs time, const QString &signal);
+    void promptIntervalMark();
+    void showMarkMenu(int index, const QPoint &globalPos);
 
-    TimeUs labelOffset() const;
-    RulerScale rulerScale() const;
-    QString statusTime(TimeUs t, TimeUs step) const;
-    int cursorAt(const QPoint &pos) const;
-    void setResizeCursor(bool on);
-    void placeCursor(int index, int x, bool snap);
-
-    TraceStyle effectiveStyle(const Trace &trace) const;
+    /* waveformmeasure.cpp: значения, измерение, переходы. */
     QString valueLabel(const SignalInfo &s, const QVector<AxisSpan> &spans, const TraceReader &reader) const;
     const QVector<AxisSpan> &spansFor(int device, TimeUs now);
     TimeUs snapToEdge(TimeUs t) const;
-    void zoomAround(TimeUs anchor, double factor);
-    void showTraceMenu(int row, const QPoint &globalPos);
-    void showFindDialog(int row);
-    void resolve(int signalId);
-    void updateStatus();
-    void setHint(const QString &text);
-
-    const Colors &colors() const;
-    QColor lineColor(const Trace &trace) const;
 
     /* Измерение между курсорами по лучу (из кэша луча); false - стоит не оба курсора или сигнала нет. */
     bool measure(Trace &trace);
@@ -555,30 +469,25 @@ private:
     /* Показать момент t: если он вне окна, окно встаёт на него серединой и слежение выключается. */
     void reveal(TimeUs t);
 
-    /* Метки: флажки на шкале (по одному на видимую метку в окне, index - номер в marks()->marks()). */
-    struct Flag {
-        int index = -1;
-        int id = 0;
-        int x = 0;
-        int x2 = 0;        // правый край интервала на экране; у точки равен x
-        bool interval = false;
-        bool agent = false;
-        bool startShown = true; // начало метки в окне (иначе флажок прижат к левому краю)
-        bool endShown = true;
-        QString signal;
-        QRect plate;
-        QString text;
-    };
+    /* waveformarchive.cpp: большой архив - сводка, подробный участок, значения. */
+    bool archiveActive() const;
+    ArchiveFrame archiveFrame() const;
+    void collectTraceRuns(const Trace &trace, const QVector<AxisSpan> &spans, QVector<TraceRun> &out);
+    bool windowSignal(const QString &path, const Registry **registry, int *signal) const;
+    QString archiveValueText(const Trace &trace, TimeUs t, bool shortForm);
+    QString archiveValueLabel(const Trace &trace);
+    bool archiveMeasure(Trace &trace);
+    TimeUs archiveSnap(TimeUs t) const;
+    bool archiveFindValue(const Trace &trace, const ValueQuery &query, TimeUs from, bool forward, bool inclusive,
+                          TimeUs *found);
+    void drawArchiveTint(QPainter &p, const QRect &plot);
+    void drawArchiveBadge(QPainter &p, const QRect &plot);
 
-    QVector<Flag> bookmarkFlags() const;
+    /* waveformpaint.cpp: рисование. */
+    const Colors &colors() const;
+    QColor lineColor(const Trace &trace) const;
+    QVector<Flag> markFlags() const;
     int flagAt(const QPoint &pos) const;
-    void promptBookmark(TimeUs time);
-    void promptPointMark(TimeUs time, const QString &signal);
-    void promptIntervalMark();
-    void showBookmarkMenu(int index, const QPoint &globalPos);
-
-    void finishSelection(int x);
-
     void drawRuler(QPainter &p, const QRect &plot, const QVector<Flag> &flags);
     void drawHeader(QPainter &p, const RowItem &item, const QRect &plot);
     void drawRow(QPainter &p, int row, const QRect &plot, TimeUs now);
@@ -588,7 +497,8 @@ private:
     void drawCursors(QPainter &p, const QRect &plot, const QVector<Flag> &flags);
 
     Registry *m_registry;
-    QVector<Trace> m_traces;
+    TraceLayout m_layout;
+    TimeAxis m_axis;
     QScrollBar *m_scroll;  // по строкам, справа
     QScrollBar *m_hscroll; // по времени, снизу
     int m_hscrollHeight = 0;
@@ -596,8 +506,6 @@ private:
     TimeMode m_mode = TimeMode::Device;
     bool m_wallClock = false;
     bool m_follow = true;
-    TimeUs m_viewStart = 0;
-    TimeUs m_viewSpan = 10000000;
 
     bool m_cursorSet[2] = {false, false};
     TimeUs m_cursor[2] = {0, 0};
@@ -617,12 +525,9 @@ private:
     int m_hoverX = 0;
     int m_hoverY = 0;
     TimeUs m_hoverTime = 0;
-    int m_selected = -1;
-    QSet<QString> m_selection;         // пути выбранных лучей; m_selected выбран всегда
-    bool m_collapseOnRelease = false;  // щелчок по одному из нескольких выбранных: остальные снимутся при отпускании
+    bool m_collapseOnRelease = false; // щелчок по одному из нескольких выбранных: остальные снимутся при отпускании
     int m_nameWidth = 280;
-    bool m_resizeNames = false;        // тянут границу колонки имён
-    int m_nextColor = 0;
+    bool m_resizeNames = false; // тянут границу колонки имён
 
     quint64 m_seenRevision = 0;
     TimeUs m_lastChange = 0; // когда данные реестра менялись в последний раз
@@ -654,18 +559,9 @@ private:
     int m_selectFromX = 0;
     int m_selectToX = 0;
 
-    /* Группировка и строки списка (см. rowItems()). */
-    bool m_grouped = false;
-    QStringList m_userGroups; // свои группы в порядке показа
-    QSet<QString> m_collapsed;
-    mutable QVector<RowItem> m_items;
-    mutable QVector<int> m_itemOfTrace; // номер строки луча в m_items или -1
-    mutable QStringList m_groupNames;   // устройства групп по порядку
-    mutable bool m_itemsDirty = true;
-    mutable bool m_shortNames = false; // имена без устройства, см. описание выше
-
     MarkStore *m_ownMarks;
     MarkStore *m_marks;
+    QPointer<ArchiveView> m_archive;
     QPointer<QDialog> m_findDialog;
 
     /* Курсор X1 до нажатия по шкале: двойной щелчок ставит закладку и возвращает X1 на место. */
@@ -681,6 +577,7 @@ private:
     /* Живут в пределах одного кадра; списки фигур не освобождаются, чтобы не выделять память на каждый луч. */
     QHash<int, QVector<AxisSpan>> m_spanCache;
     QVector<TraceRun> m_runs;
+    QVector<TraceRun> m_detailRuns; // отрезки участка архива, к ним приставляется сводка
     QVector<QLine> m_lines;
     QVector<QRect> m_rects;
     QVector<QRect> m_plates;

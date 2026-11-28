@@ -444,6 +444,15 @@ private slots:
         QCOMPARE(out.recentWorkspaces, s.recentWorkspaces);
         QCOMPARE(out.captureDir, s.captureDir);
         QCOMPARE(out.workspaceDir, s.workspaceDir);
+        QCOMPARE(out.signalSort, NameSort::Schema);
+
+        /* Порядок дерева сигналов. */
+        for (const NameSort sort : {NameSort::Ascending, NameSort::Descending, NameSort::Schema}) {
+            s.signalSort = sort;
+            QVERIFY2(s.save(path, &error), qPrintable(error));
+            QVERIFY2(Session::load(path, out, &error), qPrintable(error));
+            QCOMPARE(out.signalSort, sort);
+        }
     }
 
     void sessionSaveCreatesDirectory()
@@ -571,11 +580,13 @@ private slots:
         s.sources.adapters = QStringList{QStringLiteral("\\Device\\NPF_{A}"), QStringLiteral("eth1")};
         s.sources.serial = {SerialChoice{QStringLiteral("COM3"), 921600, true},
                             SerialChoice{QStringLiteral("COM7"), 9600, false}};
+        s.sources.reconnect = true;
 
         QVERIFY(s.save(path));
         QVERIFY(Session::load(path, out));
         QVERIFY(!out.darkTheme);
         QVERIFY(out.sources == s.sources);
+        QVERIFY(out.sources.reconnect);
 
         QVERIFY(writeText(path, "{\"format\":\"unimon-session\",\"version\":1,\"captureDir\":\"cap\"}"));
         out = Session();
@@ -602,6 +613,101 @@ private slots:
         QVERIFY(Session::load(path, out));
         QCOMPARE(out.sources.serial, QVector<SerialChoice>({SerialChoice{QStringLiteral("COM3"), 115200, true},
                                                             SerialChoice{QStringLiteral("COM9"), 460800, false}}));
+    }
+
+    /* Выбор экспорта в CSV запоминается; без ключа и с испорченными значениями - умолчания. */
+    void sessionExportChoice()
+    {
+        QTemporaryDir dir;
+
+        QVERIFY(dir.isValid());
+
+        Session s;
+        Session out;
+        const QString path = dir.filePath(QStringLiteral("s.json"));
+
+        QVERIFY(s.exportChoice == ExportChoice());
+        QVERIFY(s.exportChoice.form == CsvForm::Wide);
+        QCOMPARE(s.exportChoice.separator, QChar(QLatin1Char(';')));
+        QCOMPARE(s.exportChoice.decimal, QChar(QLatin1Char(',')));
+        QVERIFY(s.exportChoice.bom);
+
+        s.exportChoice.form = CsvForm::Long;
+        s.exportChoice.time = CsvTime::Both;
+        s.exportChoice.raw = true;
+        s.exportChoice.separator = QLatin1Char('\t');
+        s.exportChoice.decimal = QLatin1Char('.');
+        s.exportChoice.bom = false;
+        s.exportChoice.dir = QStringLiteral("D:/выгрузка");
+
+        QVERIFY(s.save(path));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(out.exportChoice == s.exportChoice);
+
+        QVERIFY(writeText(path, "{\"format\":\"unimon-session\",\"version\":1}"));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(out.exportChoice == ExportChoice());
+
+        /* Разделитель, совпадающий с десятичным знаком, - испорченный файл: оба по умолчанию. */
+        QVERIFY(writeText(path, "{\"format\":\"unimon-session\",\"version\":1,"
+                                "\"export\":{\"form\":\"tall\",\"time\":\"wall\",\"separator\":\",\",\"decimal\":\",\"}}"));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(out.exportChoice.form == CsvForm::Wide);
+        QVERIFY(out.exportChoice.time == CsvTime::Wall);
+        QCOMPARE(out.exportChoice.separator, QChar(QLatin1Char(';')));
+        QCOMPARE(out.exportChoice.decimal, QChar(QLatin1Char(',')));
+    }
+
+    /* Куда писать захват запоминается; без ключа и с испорченными значениями - умолчания (временный файл). */
+    void sessionRecordingChoice()
+    {
+        QTemporaryDir dir;
+
+        QVERIFY(dir.isValid());
+
+        Session s;
+        Session out;
+        const QString path = dir.filePath(QStringLiteral("s.json"));
+
+        QVERIFY(s.recording == RecordingChoice());
+        QVERIFY(!s.recording.folder);
+        QCOMPARE(s.recording.periodMinutes, 60);
+        QCOMPARE(s.recording.partMb, 1024);
+        QVERIFY(!s.recording.ring);
+        QCOMPARE(s.recording.ringGb, 100);
+        QCOMPARE(s.recording.ringDays, 0);
+        QCOMPARE(s.recording.minFreeGb, 2);
+
+        s.recording.folder = true;
+        s.recording.path = QStringLiteral("D:/архив");
+        s.recording.periodMinutes = 15;
+        s.recording.partMb = 512;
+        s.recording.ring = true;
+        s.recording.ringGb = 300;
+        s.recording.ringDays = 90;
+        s.recording.minFreeGb = 10;
+
+        QVERIFY(s.save(path));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(out.recording == s.recording);
+
+        /* Старый файл без ключа. */
+        QVERIFY(writeText(path, "{\"format\":\"unimon-session\",\"version\":1}"));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(out.recording == RecordingChoice());
+
+        /* Числа вне разумного - по умолчанию; папка без пути - временный файл. */
+        QVERIFY(writeText(path, "{\"format\":\"unimon-session\",\"version\":1,"
+                                "\"recording\":{\"mode\":\"folder\",\"folder\":\"\",\"periodMin\":0,\"partMb\":-5,"
+                                "\"limit\":\"ring\",\"ringGb\":-1,\"ringDays\":99999999,\"minFreeGb\":0}}"));
+        QVERIFY(Session::load(path, out));
+        QVERIFY(!out.recording.folder);
+        QVERIFY(out.recording.ring);
+        QCOMPARE(out.recording.periodMinutes, 60);
+        QCOMPARE(out.recording.partMb, 1024);
+        QCOMPARE(out.recording.ringGb, 100);
+        QCOMPARE(out.recording.ringDays, 0);
+        QCOMPARE(out.recording.minFreeGb, 2);
     }
 
     void defaultPathEndsWithSessionJson()

@@ -350,7 +350,20 @@ bool Workspace::load(const QString &path, Workspace &out, QString *error)
 
 bool operator==(const SourceChoice &a, const SourceChoice &b)
 {
-    return a.udp == b.udp && a.port == b.port && a.adapters == b.adapters && a.serial == b.serial;
+    return a.udp == b.udp && a.port == b.port && a.adapters == b.adapters && a.serial == b.serial
+           && a.reconnect == b.reconnect;
+}
+
+bool operator==(const RecordingChoice &a, const RecordingChoice &b)
+{
+    return a.folder == b.folder && a.path == b.path && a.periodMinutes == b.periodMinutes && a.partMb == b.partMb
+           && a.ring == b.ring && a.ringGb == b.ringGb && a.ringDays == b.ringDays && a.minFreeGb == b.minFreeGb;
+}
+
+bool operator==(const ExportChoice &a, const ExportChoice &b)
+{
+    return a.form == b.form && a.time == b.time && a.raw == b.raw && a.separator == b.separator
+           && a.decimal == b.decimal && a.bom == b.bom && a.dir == b.dir;
 }
 
 void Session::touchRecent(const QString &path)
@@ -415,6 +428,7 @@ bool Session::save(const QString &path, QString *error) const
     }
 
     src.insert(QStringLiteral("serial"), serial);
+    src.insert(QStringLiteral("reconnect"), sources.reconnect);
     o.insert(QStringLiteral("sources"), src);
 
     QJsonObject mcp;
@@ -422,6 +436,34 @@ bool Session::save(const QString &path, QString *error) const
     mcp.insert(QStringLiteral("enabled"), mcpEnabled);
     mcp.insert(QStringLiteral("port"), mcpPort);
     o.insert(QStringLiteral("mcp"), mcp);
+    o.insert(QStringLiteral("signalSort"), signalSort == NameSort::Ascending    ? QStringLiteral("asc")
+                                           : signalSort == NameSort::Descending ? QStringLiteral("desc")
+                                                                                : QStringLiteral("schema"));
+
+    QJsonObject ex;
+
+    ex.insert(QStringLiteral("form"), exportChoice.form == CsvForm::Long ? QStringLiteral("long") : QStringLiteral("wide"));
+    ex.insert(QStringLiteral("time"), exportChoice.time == CsvTime::Wall   ? QStringLiteral("wall")
+                                      : exportChoice.time == CsvTime::Both ? QStringLiteral("both")
+                                                                           : QStringLiteral("elapsed"));
+    ex.insert(QStringLiteral("raw"), exportChoice.raw);
+    ex.insert(QStringLiteral("separator"), QString(exportChoice.separator));
+    ex.insert(QStringLiteral("decimal"), QString(exportChoice.decimal));
+    ex.insert(QStringLiteral("bom"), exportChoice.bom);
+    ex.insert(QStringLiteral("dir"), exportChoice.dir);
+    o.insert(QStringLiteral("export"), ex);
+
+    QJsonObject rec;
+
+    rec.insert(QStringLiteral("mode"), recording.folder ? QStringLiteral("folder") : QStringLiteral("temp"));
+    rec.insert(QStringLiteral("folder"), recording.path);
+    rec.insert(QStringLiteral("periodMin"), recording.periodMinutes);
+    rec.insert(QStringLiteral("partMb"), recording.partMb);
+    rec.insert(QStringLiteral("limit"), recording.ring ? QStringLiteral("ring") : QStringLiteral("stop"));
+    rec.insert(QStringLiteral("ringGb"), recording.ringGb);
+    rec.insert(QStringLiteral("ringDays"), recording.ringDays);
+    rec.insert(QStringLiteral("minFreeGb"), recording.minFreeGb);
+    o.insert(QStringLiteral("recording"), rec);
 
     const QString dir = QFileInfo(path).absolutePath();
 
@@ -497,6 +539,55 @@ bool Session::load(const QString &path, Session &out, QString *error)
     s.mcpEnabled = mcp.value(QStringLiteral("enabled")).toBool(false);
     s.mcpPort = (mcpPort >= 1 && mcpPort <= 65535) ? mcpPort : s.mcpPort;
 
+    const QString signalSort = o.value(QStringLiteral("signalSort")).toString();
+
+    s.signalSort = (signalSort == QLatin1String("asc"))    ? NameSort::Ascending
+                   : (signalSort == QLatin1String("desc")) ? NameSort::Descending
+                                                           : NameSort::Schema;
+
+    /* Выбор экспорта: незнакомые значения - испорченный файл, остаётся выбор по умолчанию. */
+    const QJsonObject ex = o.value(QStringLiteral("export")).toObject();
+    const QString form = ex.value(QStringLiteral("form")).toString();
+    const QString time = ex.value(QStringLiteral("time")).toString();
+    const QString separator = ex.value(QStringLiteral("separator")).toString();
+    const QString decimal = ex.value(QStringLiteral("decimal")).toString();
+
+    s.exportChoice.form = (form == QLatin1String("long")) ? CsvForm::Long : CsvForm::Wide;
+    s.exportChoice.time = (time == QLatin1String("wall"))   ? CsvTime::Wall
+                          : (time == QLatin1String("both")) ? CsvTime::Both
+                                                            : CsvTime::Elapsed;
+    s.exportChoice.raw = ex.value(QStringLiteral("raw")).toBool(false);
+    s.exportChoice.bom = ex.value(QStringLiteral("bom")).toBool(true);
+    s.exportChoice.dir = ex.value(QStringLiteral("dir")).toString();
+
+    if (separator.size() == 1 && QStringLiteral(";,\t").contains(separator) && decimal.size() == 1
+        && QStringLiteral(",.").contains(decimal) && separator != decimal) {
+        s.exportChoice.separator = separator.at(0);
+        s.exportChoice.decimal = decimal.at(0);
+    }
+
+    /* Куда писать захват: число вне разумного - испорченный файл, остаётся значение по умолчанию. */
+    const QJsonObject rec = o.value(QStringLiteral("recording")).toObject();
+    const auto number = [&rec](const char *key, const int fallback, const int min, const int max) {
+        const int value = rec.value(QLatin1String(key)).toInt(fallback);
+
+        return (value >= min && value <= max) ? value : fallback;
+    };
+
+    s.recording.folder = rec.value(QStringLiteral("mode")).toString() == QLatin1String("folder");
+    s.recording.path = rec.value(QStringLiteral("folder")).toString();
+    s.recording.periodMinutes = number("periodMin", s.recording.periodMinutes, 1, 24 * 60);
+    s.recording.partMb = number("partMb", s.recording.partMb, kMinPartMb, kMaxPartMb);
+    s.recording.ring = rec.value(QStringLiteral("limit")).toString() == QLatin1String("ring");
+    s.recording.ringGb = number("ringGb", s.recording.ringGb, 0, kMaxRingGb);
+    s.recording.ringDays = number("ringDays", s.recording.ringDays, 0, kMaxRingDays);
+    s.recording.minFreeGb = number("minFreeGb", s.recording.minFreeGb, kMinFreeGbMin, kMinFreeGbMax);
+
+    /* Папка без пути - писать некуда: временный файл. */
+    if (s.recording.path.isEmpty()) {
+        s.recording.folder = false;
+    }
+
     const QJsonObject src = o.value(QStringLiteral("sources")).toObject();
 
     s.sources.udp = src.value(QStringLiteral("udp")).toBool(s.sources.udp);
@@ -513,6 +604,8 @@ bool Session::load(const QString &path, Session &out, QString *error)
             s.sources.adapters.append(id);
         }
     }
+
+    s.sources.reconnect = src.value(QStringLiteral("reconnect")).toBool(false);
 
     QStringList seenPorts;
 

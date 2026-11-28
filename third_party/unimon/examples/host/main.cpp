@@ -2,12 +2,17 @@
  * Пример программы-хоста на unimon::engine.
  *
  *   unimon_host_example live --udp 12345 [--archive D:/arch] [--split-min 60] [--watch 3A/CH/STATE ...]
- *   unimon_host_example play D:/arch/run_2026-11-19_14-00-00.umrec [--speed 10]
+ *   unimon_host_example live --udp 12345 --folder D:/arch [--ring-gb 100] [--ring-days 30]
+ *   unimon_host_example play D:/arch/run_2026-11-19_14-00-00.umrec [D:/arch/run_2026-11-19_15-00-00.umrec ...] [--speed 10]
  *
  * live - живой приём: печатает состояние связи, перезапуски и значения
- *        отслеживаемых сигналов, пишет архив и сам нарезает его по времени;
- *        при потере связи ставит метку в архив (журнал ведёт хост, не библиотека).
- * play - воспроизведение архива с печатью тех же событий.
+ *        отслеживаемых сигналов, пишет архив; при потере связи ставит метку в
+ *        архив (журнал ведёт хост, не библиотека). Архив --archive хост нарезает
+ *        по времени сам, своим таймером; архив --folder нарезает библиотека:
+ *        часовые части, кольцо по объёму и возрасту, остановка или удаление
+ *        старых частей, когда кончается место.
+ * play - воспроизведение архива с печатью тех же событий; несколько файлов
+ *        нарезки воспроизводятся как один архив.
  */
 
 #include "unimon/engine/monitor.h"
@@ -86,7 +91,10 @@ int live(QCoreApplication &app, const QStringList &args)
 {
     quint16 udp = 12345;
     QString archiveDir;
+    QString folder;
     int splitMin = 60;
+    int ringGb = 0;
+    int ringDays = 0;
     QStringList watch;
 
     for (int i = 0; i + 1 < args.size(); i++) {
@@ -96,6 +104,12 @@ int live(QCoreApplication &app, const QStringList &args)
             archiveDir = args[++i];
         } else if (args[i] == "--split-min") {
             splitMin = qMax(1, args[++i].toInt());
+        } else if (args[i] == "--folder") {
+            folder = args[++i];
+        } else if (args[i] == "--ring-gb") {
+            ringGb = qMax(0, args[++i].toInt());
+        } else if (args[i] == "--ring-days") {
+            ringDays = qMax(0, args[++i].toInt());
         } else if (args[i] == "--watch") {
             watch.append(args[++i]);
         }
@@ -122,7 +136,34 @@ int live(QCoreApplication &app, const QStringList &args)
         }
     });
 
-    if (!archiveDir.isEmpty()) {
+    QObject::connect(monitor, &Monitor::archivePartDeleted,
+                     [](const QString &path) { print("старая часть архива удалена: " + path); });
+    QObject::connect(monitor, &Monitor::archiveSpaceLow, [](const qint64 freeBytes) {
+        print(QStringLiteral("мало места для архива: свободно %1 МБ").arg(freeBytes / (1024 * 1024)));
+    });
+
+    if (!folder.isEmpty()) {
+        /* Нарезку, пределы и свободное место ведёт библиотека. */
+        ArchiveFolderOptions options;
+        QString error;
+
+        options.folder = folder;
+        options.prefix = QStringLiteral("run");
+        options.partSeconds = 3600;
+
+        if (ringGb > 0 || ringDays > 0) {
+            options.limit = ArchiveLimit::Ring;
+            options.ringMaxBytes = ringGb * kGiB;
+            options.ringMaxDays = ringDays;
+        }
+
+        if (!monitor->startArchiveFolder(options, &error)) {
+            print("архив не открылся: " + error);
+            return 1;
+        }
+
+        monitor->setArchiveNote(QStringLiteral("пример хоста, UDP %1").arg(udp));
+    } else if (!archiveDir.isEmpty()) {
         QString error;
 
         QDir().mkpath(archiveDir);
@@ -161,10 +202,13 @@ int play(QCoreApplication &app, const QStringList &args)
     }
 
     double speed = 1.0;
+    QStringList files;
 
-    for (int i = 1; i + 1 < args.size(); i++) {
-        if (args[i] == "--speed") {
+    for (int i = 0; i < args.size(); i++) {
+        if (args[i] == "--speed" && i + 1 < args.size()) {
             speed = args[++i].toDouble();
+        } else {
+            files.append(args[i]);
         }
     }
 
@@ -173,12 +217,15 @@ int play(QCoreApplication &app, const QStringList &args)
 
     connectPrinting(player, {});
 
-    if (!player->open(args.first(), &error)) {
-        print("файл не открылся: " + error);
+    /* Несколько файлов нарезки - один архив на общей оси; промежутки между файлами - время без связи. */
+    if (!player->open(files, &error)) {
+        print("архив не открылся: " + error);
         return 1;
     }
 
-    print(QStringLiteral("файл: %1, %2 с, начало %3").arg(player->file()).arg(player->duration() / 1000000.0)
+    print(QStringLiteral("архив: %1, %2 с, начало %3")
+              .arg(player->files().join(QStringLiteral(" + ")))
+              .arg(player->duration() / 1000000.0)
               .arg(QDateTime::fromMSecsSinceEpoch(player->originWallMs()).toString(Qt::ISODate)));
 
     for (const Player::DeviceTimeline &line : player->timeline()) {
@@ -209,7 +256,8 @@ int main(int argc, char *argv[])
 
     if (args.isEmpty() || (args.first() != "live" && args.first() != "play")) {
         print("unimon_host_example live --udp 12345 [--archive DIR] [--split-min 60] [--watch PATH ...]");
-        print("unimon_host_example play FILE.umrec [--speed 10]");
+        print("unimon_host_example live --udp 12345 --folder DIR [--ring-gb 100] [--ring-days 30] [--watch PATH ...]");
+        print("unimon_host_example play FILE.umrec [FILE.umrec ...] [--speed 10]");
         return 1;
     }
 

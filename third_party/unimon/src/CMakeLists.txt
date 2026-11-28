@@ -35,6 +35,8 @@ add_library(unimon_core STATIC
     unimon/core/timeformat.h
     unimon/core/marks.cpp
     unimon/core/marks.h
+    unimon/core/csvexport.cpp
+    unimon/core/csvexport.h
 )
 target_link_libraries(unimon_core PUBLIC ${UNIMON_QT}::Core unimon_proto)
 set_target_properties(unimon_core PROPERTIES AUTOMOC ON)
@@ -57,6 +59,14 @@ add_library(unimon_io STATIC
     unimon/io/recorder.h
     unimon/io/archivewriter.cpp
     unimon/io/archivewriter.h
+    unimon/io/archivefolder.cpp
+    unimon/io/archivefolder.h
+    unimon/io/partindex.cpp
+    unimon/io/partindex.h
+    unimon/io/archivereader.cpp
+    unimon/io/archivereader.h
+    unimon/io/sourceset.cpp
+    unimon/io/sourceset.h
 )
 target_link_libraries(unimon_io PUBLIC ${UNIMON_QT}::Core ${UNIMON_QT}::Network ${UNIMON_QT}::SerialPort unimon_core)
 if(WIN32)
@@ -92,7 +102,7 @@ if(UNIMON_BUILD_UI OR UNIMON_BUILD_TOOLS)
         unimon/agent/mcpserver.cpp
         unimon/agent/mcpserver.h
     )
-    target_link_libraries(unimon_agent PUBLIC ${UNIMON_QT}::Core ${UNIMON_QT}::Network unimon_core)
+    target_link_libraries(unimon_agent PUBLIC ${UNIMON_QT}::Core ${UNIMON_QT}::Network unimon_io)
     set_target_properties(unimon_agent PROPERTIES AUTOMOC ON)
     unimon_setup_target(unimon_agent)
 endif()
@@ -103,6 +113,10 @@ endif()
 
 # ui: окна приложения. Отдельной библиотекой, чтобы их можно было поднять в тестах.
 add_library(unimon_ui STATIC
+    unimon/app/archiveview.cpp
+    unimon/app/archiveview.h
+    unimon/app/exportdialog.cpp
+    unimon/app/exportdialog.h
     unimon/app/icons.cpp
     unimon/app/icons.h
     unimon/app/mainwindow.cpp
@@ -110,9 +124,21 @@ add_library(unimon_ui STATIC
     unimon/app/markspanel.cpp
     unimon/app/markspanel.h
     unimon/app/plottab.cpp
+    unimon/app/recordingdialog.cpp
+    unimon/app/recordingdialog.h
     unimon/app/plottab.h
+    unimon/app/timeaxis.cpp
+    unimon/app/timeaxis.h
+    unimon/app/tracelayout.cpp
+    unimon/app/tracelayout.h
     unimon/app/waveformview.cpp
     unimon/app/waveformview.h
+    unimon/app/waveformview_p.h
+    unimon/app/waveformarchive.cpp
+    unimon/app/waveforminput.cpp
+    unimon/app/waveformmeasure.cpp
+    unimon/app/waveformmenus.cpp
+    unimon/app/waveformpaint.cpp
     unimon/app/signaltreemodel.cpp
     unimon/app/signaltreemodel.h
     unimon/app/theme.cpp
@@ -120,6 +146,8 @@ add_library(unimon_ui STATIC
     unimon/app/sourcespanel.cpp
     unimon/app/sourcespanel.h
     unimon/app/traceconfig.h
+    unimon/app/valuequery.cpp
+    unimon/app/valuequery.h
     unimon/app/workspace.cpp
     unimon/app/workspace.h
 )

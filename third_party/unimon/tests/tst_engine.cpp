@@ -6,13 +6,17 @@
 #include "testschema.h"
 
 #include "unimon/engine/engine.h"
+#include "unimon/io/archivefolder.h"
 #include "unimon/io/serialsource.h"
 #include "udiag/udiag_frame.hpp"
 
+#include <QMutex>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUdpSocket>
 #include <QtTest>
+
+#include <atomic>
 
 using namespace um;
 
@@ -271,11 +275,25 @@ private slots:
 
         QVERIFY(engine.captureNote().isEmpty());
 
-        /* Оборванный файл показывается до обрыва, и об этом сказано. */
+        /*
+         * Оборванный файл показывается до обрыва, и об этом сказано. Обрыв - посреди
+         * последнего блока: в нём последнее значение (сохранение на ходу закрыло
+         * блок с первыми двумя).
+         */
         const QString cut = dir.filePath(QStringLiteral("cut.umrec"));
+        qint64 cutAt = 0;
+
+        {
+            RecordReader reader;
+
+            QVERIFY(reader.open(saved));
+            QVERIFY(reader.hasIndex());
+            QVERIFY(reader.blocks().size() >= 2);
+            cutAt = reader.blocks().last().offset + 20;
+        }
 
         QVERIFY(QFile::copy(saved, cut));
-        QVERIFY(QFile::resize(cut, QFileInfo(cut).size() - 5));
+        QVERIFY(QFile::resize(cut, cutAt));
         QVERIFY2(engine.openCapture(cut, &error), qPrintable(error));
         QVERIFY(!engine.captureNote().isEmpty());
         QCOMPARE(snapshot(*registry, statePath).values, QVector<qint64>({1, 2}));
@@ -307,6 +325,65 @@ private slots:
         /* Схема пришла: придержанное разобрано, история с первого значения. */
         QTRY_COMPARE(snapshot(*registry, statePath).values, QVector<qint64>({1, 2}));
         QCOMPARE(engine.ingest()->totals().held, quint64(0));
+    }
+
+    /*
+     * Сохранение на ходу - целый файл UMREC2 с оглавлением: начатый блок
+     * закрывается, к копии дописывается оглавление. Открытый, он совпадает с
+     * захватом на момент сохранения.
+     */
+    void runningSaveIsCompleteFile()
+    {
+        QTemporaryDir dir;
+        Engine engine;
+        Registry *registry = engine.registry();
+        const QString statePath = QStringLiteral("3A/CH/STATE");
+        const QString adcPath = QStringLiteral("3A/CH/ADC");
+        const QString saved = dir.filePath(QStringLiteral("running.umrec"));
+        const quint16 port = freePort();
+        QString error;
+
+        QVERIFY(port != 0);
+        engine.startUdp(port);
+
+        Device device(port);
+
+        device.sendSchema();
+
+        for (int i = 0; i < 5; i++) {
+            device.sendData(static_cast<uint64_t>(i % 3), i * 10);
+            QTest::qWait(5);
+        }
+
+        QTRY_COMPARE(snapshot(*registry, statePath).values.size(), 5);
+
+        const Snapshot liveState = snapshot(*registry, statePath);
+        const Snapshot liveAdc = snapshot(*registry, adcPath);
+        const quint64 liveDatagrams = engine.ingest()->totals().datagrams;
+
+        QVERIFY2(engine.saveCapture(saved, &error), qPrintable(error));
+
+        RecordReader reader;
+
+        QVERIFY(reader.open(saved));
+        QCOMPARE(reader.version(), 2);
+        QVERIFY(reader.hasIndex());
+        QVERIFY(!reader.tailDamaged());
+        QVERIFY(!reader.blocks().isEmpty());
+
+        /* Захват идёт дальше; копия от этого не меняется. */
+        const qint64 savedSize = QFileInfo(saved).size();
+
+        device.sendData(2, 99);
+        QTRY_COMPARE(snapshot(*registry, statePath).values.size(), 6);
+        engine.stopUdp();
+        QCOMPARE(QFileInfo(saved).size(), savedSize);
+
+        QVERIFY2(engine.openCapture(saved, &error), qPrintable(error));
+        QVERIFY2(engine.captureNote().isEmpty(), qPrintable(engine.captureNote()));
+        QVERIFY(snapshot(*registry, statePath) == liveState);
+        QVERIFY(snapshot(*registry, adcPath) == liveAdc);
+        QCOMPARE(engine.ingest()->totals().datagrams, liveDatagrams);
     }
 
     /* Захват, начатый при уже известной схеме, хранит её в начале файла: без новой рассылки он разбирается. */
@@ -397,6 +474,57 @@ private slots:
         QVERIFY(port != 0);
         engine.startUdp(port);
         QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        Device device(port);
+
+        device.sendData(2, 2);
+        QTRY_VERIFY(engine.ingest()->totals().held >= 1);
+        QCOMPARE(engine.registry()->deviceCount(), 0);
+        QVERIFY2(engine.saveCapture(second, &error), qPrintable(error));
+
+        Engine reader;
+
+        QVERIFY2(reader.openCapture(second, &error), qPrintable(error));
+        QCOMPARE(reader.registry()->deviceCount(), 0);
+        QCOMPARE(reader.registry()->signalCount(), 0);
+        QVERIFY(reader.ingest()->totals().held >= 1);
+    }
+
+    /*
+     * Схемы живых устройств, принятые до открытия файла, тоже забыты: захват после
+     * файла пишется без них - так же, как он виден на экране.
+     */
+    void liveSchemasBeforeOpenedFileAreNotWrittenToNewCapture()
+    {
+        QTemporaryDir dir;
+
+        QVERIFY(dir.isValid());
+
+        const QString first = dir.filePath(QStringLiteral("first.umrec"));
+        const QString second = dir.filePath(QStringLiteral("second.umrec"));
+        QString error;
+        Engine engine;
+        quint16 port = freePort();
+
+        QVERIFY(port != 0);
+
+        {
+            engine.startUdp(port);
+
+            Device device(port);
+
+            device.sendSchema();
+            device.sendData(1, 1);
+            QTRY_COMPARE(snapshot(*engine.registry(), QStringLiteral("3A/CH/STATE")).values, QVector<qint64>({1}));
+            engine.stopSources();
+            QVERIFY2(engine.saveCapture(first, &error), qPrintable(error));
+        }
+
+        QVERIFY2(engine.openCapture(first, &error), qPrintable(error));
+
+        port = freePort();
+        QVERIFY(port != 0);
+        engine.startUdp(port);
 
         Device device(port);
 
@@ -674,6 +802,421 @@ private slots:
         QCOMPARE(reader.registry()->deviceCount(), 2);
         QCOMPARE(snapshot(*reader.registry(), QStringLiteral("3A/CH/ADC")).values, QVector<qint64>({100, 200}));
         QCOMPARE(snapshot(*reader.registry(), QStringLiteral("3A #3/CH/ADC")).values, QVector<qint64>({100, 200}));
+    }
+    /*
+     * С переподключением порт, закрывшийся сам, захват не останавливает, даже
+     * если он единственный: порт ждёт, а вернувшись, приносит данные того же
+     * устройства на ту же ось, без ложного перезапуска. Без переподключения
+     * отказ единственного порта, как и раньше, останавливает захват.
+     */
+    void serialReconnectKeepsCapture()
+    {
+        Engine engine;
+        QMutex mutex;
+        FakePort *current = nullptr;
+        std::atomic<bool> present{true};
+        std::atomic<int> opens{0};
+        QSignalSpy states(&engine, &Engine::serialStateChanged);
+        QSignalSpy waiting(&engine, &Engine::serialWaiting);
+        const QString name = QStringLiteral("COM3");
+
+        engine.serialSource()->setOpener([&](const QString &, int, QString *error) -> QIODevice * {
+            if (!present) {
+                *error = QStringLiteral("порт не найден");
+
+                return nullptr;
+            }
+
+            auto *port = new FakePort;
+
+            port->open(QIODevice::ReadOnly);
+            opens++;
+
+            QMutexLocker lock(&mutex);
+
+            current = port;
+
+            return port;
+        });
+
+        const auto port = [&]() {
+            QMutexLocker lock(&mutex);
+
+            return current;
+        };
+
+        /* Устройство не перезапускается: его часы идут вровень с настоящими и через разрыв. */
+        QElapsedTimer clock;
+        uint16_t seq = 0;
+
+        clock.start();
+
+        const auto deviceUs = [&clock]() { return 1000000 + static_cast<uint64_t>(clock.nsecsElapsed() / 1000); };
+
+        QVERIFY(!engine.autoReconnect());
+        engine.setAutoReconnect(true);
+        QVERIFY(engine.autoReconnect());
+
+        engine.openSerial(name, 115200);
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        QByteArray stream;
+
+        for (const testschema::Bytes &m : testschema::schemaMessages(3, seq, deviceUs())) {
+            stream += frame(m);
+        }
+
+        stream += frame(testschema::channelMessage(3, seq++, deviceUs(), 1, 1, 100));
+        feed(port(), stream);
+        QTRY_COMPARE(snapshot(*engine.registry(), QStringLiteral("3A/CH/ADC")).values, QVector<qint64>({100}));
+
+        /* Переходник выдернули: порт ждёт, захват идёт. */
+        present = false;
+
+        FakePort *pulled = port();
+
+        QMetaObject::invokeMethod(pulled, [pulled] { pulled->close(); }, Qt::BlockingQueuedConnection);
+        QTRY_COMPARE(waiting.size(), 1);
+        QCOMPARE(waiting.at(0).at(0).toString(), name);
+        QVERIFY(engine.sourcesActive());
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        /* Ни одна попытка открыть порт заново не закрыла его и не остановила захват. */
+        QTest::qWait(1300);
+        QCOMPARE(states.size(), 1);
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        present = true;
+        QTRY_COMPARE_WITH_TIMEOUT(states.size(), 2, 5000);
+        QCOMPARE(states.at(1).at(0).toString(), name);
+        QCOMPARE(states.at(1).at(1).toBool(), true);
+        QCOMPARE(opens.load(), 2);
+
+        feed(port(), frame(testschema::channelMessage(3, seq++, deviceUs(), 2, 1, 200)));
+        QTRY_COMPARE(snapshot(*engine.registry(), QStringLiteral("3A/CH/ADC")).values, QVector<qint64>({100, 200}));
+        QCOMPARE(engine.registry()->deviceCount(), 1);
+        QCOMPARE(engine.registry()->device(0).clock.restarts(), quint32(0));
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        /* Без переподключения отказ единственного порта останавливает захват. */
+        engine.setAutoReconnect(false);
+        present = false;
+        pulled = port();
+        QMetaObject::invokeMethod(pulled, [pulled] { pulled->close(); }, Qt::BlockingQueuedConnection);
+        QTRY_VERIFY(!engine.sourcesActive());
+        QVERIFY(engine.captureState() == Engine::CaptureState::Stopped);
+        QCOMPARE(waiting.size(), 1);
+        QTRY_COMPARE(states.size(), 3);
+        QVERIFY(!states.at(2).at(2).toString().isEmpty());
+    }
+
+    /* Стоп отменяет ожидание; порт, ждавший при выключении переподключения, закрывается и останавливает захват. */
+    void stopCancelsWaitingPort()
+    {
+        Engine engine;
+        FakePort *current = nullptr;
+        std::atomic<bool> present{true};
+        std::atomic<int> attempts{0};
+        QMutex mutex;
+        QSignalSpy states(&engine, &Engine::serialStateChanged);
+        QSignalSpy waiting(&engine, &Engine::serialWaiting);
+
+        engine.serialSource()->setOpener([&](const QString &, int, QString *error) -> QIODevice * {
+            attempts++;
+
+            if (!present) {
+                *error = QStringLiteral("порт не найден");
+
+                return nullptr;
+            }
+
+            auto *port = new FakePort;
+
+            port->open(QIODevice::ReadOnly);
+
+            QMutexLocker lock(&mutex);
+
+            current = port;
+
+            return port;
+        });
+
+        const auto pull = [&]() {
+            present = false;
+
+            FakePort *port = nullptr;
+
+            {
+                QMutexLocker lock(&mutex);
+
+                port = current;
+            }
+
+            QMetaObject::invokeMethod(port, [port] { port->close(); }, Qt::BlockingQueuedConnection);
+        };
+
+        engine.setAutoReconnect(true);
+        engine.openSerial(QStringLiteral("COM3"), 115200);
+        pull();
+        QTRY_COMPARE(waiting.size(), 1);
+
+        engine.stopSources();
+        QVERIFY(!engine.sourcesActive());
+        QVERIFY(engine.captureState() == Engine::CaptureState::Stopped);
+        QTRY_COMPARE(states.size(), 2);
+        QCOMPARE(states.at(1).at(1).toBool(), false);
+        QVERIFY(states.at(1).at(2).toString().isEmpty());
+
+        const int before = attempts;
+
+        present = true;
+        QTest::qWait(1300);
+        QCOMPARE(attempts.load(), before);
+
+        /* Выключили переподключение, пока порт ждал: захват останавливается. */
+        engine.openSerial(QStringLiteral("COM3"), 115200);
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+        pull();
+        QTRY_COMPARE(waiting.size(), 2);
+        engine.setAutoReconnect(false);
+        QTRY_VERIFY(!engine.sourcesActive());
+        QVERIFY(engine.captureState() == Engine::CaptureState::Stopped);
+    }
+
+    /* Захват в папку архива: части, несохранённым не считается, "сохранить" нельзя, метки - в файлы частей. */
+    void folderCaptureWritesParts()
+    {
+        QTemporaryDir dir;
+        const QString folder = dir.filePath(QStringLiteral("arch"));
+        const QString statePath = QStringLiteral("3A/CH/STATE");
+        const QString adcPath = QStringLiteral("3A/CH/ADC");
+        Engine engine;
+        ArchiveFolderOptions options;
+        QString error;
+
+        options.folder = folder;
+        options.partSeconds = 0;
+        options.maxPartBytes = 3000;
+
+        engine.configureArchive([](ArchiveFolder *archive) { archive->setPollIntervalMs(0); });
+        QVERIFY2(engine.setRecordMode(Engine::RecordMode::Folder, options, &error), qPrintable(error));
+        QVERIFY(engine.recordMode() == Engine::RecordMode::Folder);
+
+        const quint16 port = freePort();
+
+        QVERIFY(port != 0);
+        engine.startUdp(port);
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+        QVERIFY(engine.isFolderCapture());
+        QVERIFY2(engine.recordError().isEmpty(), qPrintable(engine.recordError()));
+        QCOMPARE(QDir(engine.captureFolder()), QDir(folder));
+
+        /* Пока захват идёт, куда писать, не меняется. */
+        QVERIFY(!engine.setRecordMode(Engine::RecordMode::TempFile, options, &error));
+        QVERIFY(!error.isEmpty());
+
+        Device device(port);
+
+        device.sendSchema();
+        device.sendData(1, 0);
+        QTRY_COMPARE(snapshot(*engine.registry(), statePath).values.size(), 1);
+
+        /* Метка в первой части. */
+        Mark first;
+
+        first.start = 1000;
+        first.text = QStringLiteral("в начале");
+
+        const int firstId = engine.marks()->add(first);
+
+        for (int i = 1; i <= 150; i++) {
+            device.sendData(static_cast<uint64_t>(i % 3), i);
+
+            if (i % 20 == 0) {
+                QTest::qWait(5);
+            }
+        }
+
+        QTRY_COMPARE(snapshot(*engine.registry(), adcPath).values.size(), 151);
+        QTRY_VERIFY(engine.archiveStatus().parts >= 3);
+        QVERIFY(engine.archiveStatus().recording);
+        QCOMPARE(QDir(engine.archiveStatus().folder), QDir(folder));
+
+        /* Метка в текущей части - в её файл меток. */
+        Mark last;
+
+        last.start = engine.registry()->now();
+        last.text = QStringLiteral("в конце");
+        engine.marks()->add(last);
+
+        const QStringList parts = archiveParts(folder);
+
+        QVERIFY(parts.size() >= 3);
+        QVERIFY(!engine.hasUnsavedCapture());
+        QVERIFY(!engine.saveCapture(dir.filePath(QStringLiteral("copy.umrec")), &error));
+        QVERIFY2(error.contains(QStringLiteral("уже записан в папку архива")), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("copy.umrec"))));
+
+        MarkStore firstMarks;
+        MarkStore lastMarks;
+
+        QVERIFY2(firstMarks.load(MarkStore::markFileFor(parts.first()), &error), qPrintable(error));
+        QCOMPARE(firstMarks.marks().size(), 1);
+        QCOMPARE(firstMarks.marks().first().text, QStringLiteral("в начале"));
+        QCOMPARE(firstMarks.marks().first().start, TimeUs(1000));
+        QVERIFY2(lastMarks.load(MarkStore::markFileFor(parts.last()), &error), qPrintable(error));
+        QCOMPARE(lastMarks.marks().size(), 1);
+        QCOMPARE(lastMarks.marks().first().text, QStringLiteral("в конце"));
+
+        for (int i = 1; i + 1 < parts.size(); i++) {
+            QVERIFY(!QFileInfo::exists(MarkStore::markFileFor(parts[i])));
+        }
+
+        /* Остановленный захват в папке тоже не "несохранённый"; правка метки пишется в файл её части. */
+        engine.stopSources();
+        QVERIFY(engine.captureState() == Engine::CaptureState::Stopped);
+        QVERIFY(!engine.hasUnsavedCapture());
+        QVERIFY(engine.isFolderCapture());
+
+        Mark edited = *engine.marks()->find(firstId);
+
+        edited.text = QStringLiteral("исправлено");
+        QVERIFY(engine.marks()->update(edited));
+        QVERIFY(firstMarks.load(MarkStore::markFileFor(parts.first())));
+        QCOMPARE(firstMarks.marks().first().text, QStringLiteral("исправлено"));
+
+        /* Части - один захват: все значения и обе метки. */
+        Engine reader;
+
+        QVERIFY2(reader.openCaptures(archiveParts(folder), &error), qPrintable(error));
+        QCOMPARE(snapshot(*reader.registry(), adcPath).values.size(), 151);
+        QCOMPARE(reader.registry()->device(0).clock.restarts(), 0);
+        QCOMPARE(reader.marks()->marks().size(), 2);
+
+        /* После открытия файла захват уже не в папке; режим записи - прежний. */
+        QVERIFY2(engine.openCaptures(archiveParts(folder), &error), qPrintable(error));
+        QVERIFY(!engine.isFolderCapture());
+        QVERIFY(engine.recordMode() == Engine::RecordMode::Folder);
+    }
+
+    /* Кольцо удаляет старые части - вместе с ними из захвата уходят их метки. */
+    void folderRingDropsMarksOfDeletedParts()
+    {
+        QTemporaryDir dir;
+        const QString folder = dir.filePath(QStringLiteral("ring"));
+        const QString statePath = QStringLiteral("3A/CH/STATE");
+        Engine engine;
+        ArchiveFolderOptions options;
+        QString error;
+
+        options.folder = folder;
+        options.partSeconds = 0;
+        options.maxPartBytes = 2000;
+        options.limit = ArchiveLimit::Ring;
+        options.ringMaxBytes = 6000;
+
+        engine.configureArchive([](ArchiveFolder *archive) { archive->setPollIntervalMs(0); });
+        QVERIFY(engine.setRecordMode(Engine::RecordMode::Folder, options, &error));
+
+        const quint16 port = freePort();
+
+        engine.startUdp(port);
+
+        Device device(port);
+
+        device.sendSchema();
+        device.sendData(1, 0);
+        QTRY_COMPARE(snapshot(*engine.registry(), statePath).values.size(), 1);
+
+        const QString firstPart = engine.archiveStatus().file;
+        Mark mark;
+
+        mark.start = 500;
+        mark.text = QStringLiteral("в первой части");
+
+        const int id = engine.marks()->add(mark);
+
+        QVERIFY(QFileInfo::exists(MarkStore::markFileFor(firstPart)));
+
+        for (int i = 1; i <= 300; i++) {
+            device.sendData(static_cast<uint64_t>(i % 3), i);
+
+            if (i % 20 == 0) {
+                QTest::qWait(5);
+            }
+        }
+
+        QTRY_VERIFY(!QFileInfo::exists(firstPart));
+        QVERIFY(!QFileInfo::exists(MarkStore::markFileFor(firstPart)));
+        QTRY_VERIFY(engine.marks()->find(id) == nullptr);
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+
+        /* Новая метка ложится в живую часть, а не в удалённую. */
+        Mark later;
+
+        later.start = engine.registry()->now();
+        engine.marks()->add(later);
+        QVERIFY(!QFileInfo::exists(MarkStore::markFileFor(firstPart)));
+        QVERIFY(QFileInfo::exists(MarkStore::markFileFor(engine.archiveStatus().file)));
+        engine.stopSources();
+    }
+
+    /* Временный файл тоже под сторожем места: предупреждение, затем запись останавливается, захват идёт. */
+    void tempFileStopsWhenDiskIsFull()
+    {
+        const QString statePath = QStringLiteral("3A/CH/STATE");
+        std::atomic<qint64> free(2 * kGiB);
+        Engine engine;
+        ArchiveFolderOptions options;
+        QSignalSpy low(&engine, &Engine::spaceLow);
+        QString error;
+
+        options.minFreeBytes = kGiB;
+        options.warnFreeBytes = 3 * kGiB;
+
+        engine.configureArchive([&free](ArchiveFolder *archive) {
+            archive->setPollIntervalMs(0);
+            archive->setFreeSpaceQuery([&free](const QString &) { return free.load(); });
+        });
+        QVERIFY(engine.setRecordMode(Engine::RecordMode::TempFile, options, &error));
+
+        const quint16 port = freePort();
+
+        engine.startUdp(port);
+        QVERIFY2(engine.recordError().isEmpty(), qPrintable(engine.recordError()));
+        QVERIFY(!engine.isFolderCapture());
+        QTRY_COMPARE(low.count(), 1);
+        QTRY_VERIFY(engine.archiveStatus().spaceLow);
+        QVERIFY(engine.archiveStatus().folder.isEmpty());
+
+        Device device(port);
+
+        device.sendSchema();
+        device.sendData(1, 0);
+        QTRY_COMPARE(snapshot(*engine.registry(), statePath).values.size(), 1);
+
+        free = kGiB / 2;
+        engine.configureArchive([](ArchiveFolder *archive) { archive->poll(); });
+        QTRY_VERIFY(!engine.recordError().isEmpty());
+        QVERIFY2(engine.recordError().contains(QStringLiteral("меньше минимума 1 ГБ")), qPrintable(engine.recordError()));
+        QVERIFY(engine.recordError().contains(QStringLiteral("запись остановлена")));
+
+        /* Захват на экране идёт дальше, но сохранить его нельзя: в файле не всё. */
+        QVERIFY(engine.captureState() == Engine::CaptureState::Running);
+        device.sendData(2, 1);
+        QTRY_COMPARE(snapshot(*engine.registry(), statePath).values.size(), 2);
+        QVERIFY(engine.hasUnsavedCapture());
+
+        QTemporaryDir dir;
+
+        QVERIFY(!engine.saveCapture(dir.filePath(QStringLiteral("x.umrec")), &error));
+        QVERIFY2(error.contains(QStringLiteral("записан на диск не целиком")), qPrintable(error));
+        engine.stopSources();
+
+        /* Места меньше минимума с самого начала: захват идёт, но на диск не пишется. */
+        engine.startUdp(port);
+        QVERIFY2(engine.recordError().contains(QStringLiteral("запись не начата")), qPrintable(engine.recordError()));
+        engine.stopSources();
     }
 };
 

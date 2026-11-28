@@ -2,9 +2,9 @@
 
 #include "unimon/core/ingest.h"
 #include "unimon/io/adapterwatcher.h"
+#include "unimon/io/archivefolder.h"
 #include "unimon/io/archivewriter.h"
 #include "unimon/io/serialsource.h"
-#include "unimon/io/udpsource.h"
 
 #include <QDateTime>
 #include <QTimer>
@@ -214,16 +214,8 @@ private:
     QVector<QPair<QString, TimeUs>> m_restarts;
 };
 
-Monitor::Monitor(QObject *parent)
-    : StateView(parent),
-      m_udp(new UdpSource),
-      m_hsr(new HsrSource),
-      m_serial(new SerialSource),
-      m_archive(new ArchiveWriter)
+Monitor::Monitor(QObject *parent) : StateView(parent), m_sources(new SourceSet)
 {
-    registerDatagramTypes();
-    qRegisterMetaType<um::SourceKind>("um::SourceKind");
-
     m_origin = monoNowUs();
 
     const qint64 originWallMs = QDateTime::currentMSecsSinceEpoch();
@@ -232,48 +224,42 @@ Monitor::Monitor(QObject *parent)
 
     m_core = new MonitorCore(this, m_origin, originWallMs);
 
-    m_ioThread.setObjectName(QStringLiteral("unimon-io"));
     m_coreThread.setObjectName(QStringLiteral("unimon-ingest"));
-
-    for (QObject *o : {static_cast<QObject *>(m_udp), static_cast<QObject *>(m_hsr), static_cast<QObject *>(m_serial),
-                       static_cast<QObject *>(m_archive)}) {
-        o->moveToThread(&m_ioThread);
-        connect(&m_ioThread, &QThread::finished, o, &QObject::deleteLater);
-    }
-
     m_core->moveToThread(&m_coreThread);
     connect(&m_coreThread, &QThread::finished, m_core, &QObject::deleteLater);
 
-    /* Архив стоит в потоке источников и получает датаграммы раньше разбора. */
-    connect(m_udp, &UdpSource::datagrams, m_archive, &ArchiveWriter::write);
-    connect(m_hsr, &HsrSource::datagrams, m_archive, &ArchiveWriter::write);
-    connect(m_serial, &SerialSource::datagrams, m_archive, &ArchiveWriter::write);
-    connect(m_udp, &UdpSource::datagrams, m_core, &MonitorCore::onDatagrams);
-    connect(m_hsr, &HsrSource::datagrams, m_core, &MonitorCore::onDatagrams);
-    connect(m_serial, &SerialSource::datagrams, m_core, &MonitorCore::onDatagrams);
+    /* Пачка приходит в разбор уже записанной в архив. */
+    connect(m_sources.get(), &SourceSet::datagrams, m_core, &MonitorCore::onDatagrams);
 
-    connect(m_udp, &UdpSource::stateChanged, this, [this](const bool listening, const quint16 port, const QString &error) {
-        emit sourceStateChanged(SourceKind::Udp, QString::number(port), listening, error);
-    });
-    connect(m_hsr, &HsrSource::adapterStateChanged, this, [this](const QString &id, const bool open, const QString &error) {
-        emit sourceStateChanged(SourceKind::Hsr, id, open, error);
-    });
-    connect(m_serial, &SerialSource::portStateChanged, this,
-            [this](const QString &port, const bool open, const QString &error) {
-                emit sourceStateChanged(SourceKind::Serial, port, open, error);
-            });
-    connect(m_serial, &SerialSource::portStats, this, &Monitor::serialStats);
-    connect(m_archive, &ArchiveWriter::stateChanged, this,
+    connect(m_sources.get(), &SourceSet::sourceStateChanged, this, &Monitor::sourceStateChanged);
+    connect(m_sources.get(), &SourceSet::sourceWaiting, this, &Monitor::sourceWaiting);
+    connect(m_sources.get(), &SourceSet::serialStats, this, &Monitor::serialStats);
+    connect(m_sources->archive(), &ArchiveFolder::stateChanged, this,
             [this](const bool recording, const QString &path, const QString &error) {
                 /* Закрытие прежнего файла приходит уже после того, как начат следующий. */
-                if (!recording && path == m_archivePath) {
+                if (recording && !m_archiveFolder.isEmpty()) {
+                    m_archivePath = path; // следующая часть папки
+                } else if (!recording && !error.isEmpty()) {
+                    m_archivePath.clear(); // запись оборвалась; в папку она тоже больше не идёт
+                    m_archiveFolder.clear();
+                } else if (!recording && path == m_archivePath) {
                     m_archivePath.clear();
                 }
 
                 emit archiveStateChanged(recording, path, error);
             });
 
-    m_ioThread.start();
+    ArchiveFolder *archive = m_sources->archive();
+
+    connect(archive, &ArchiveFolder::partStarted, this, [this](const QString &path, qint64) { emit archivePartStarted(path); });
+    connect(archive, &ArchiveFolder::partClosed, this, &Monitor::archivePartClosed);
+    connect(archive, &ArchiveFolder::partDeleted, this, &Monitor::archivePartDeleted);
+    connect(archive, &ArchiveFolder::spaceLow, this, &Monitor::archiveSpaceLow);
+    connect(archive, &ArchiveFolder::partIndexed, this, &Monitor::archivePartIndexed);
+
+    /* Закрытые части и файлы архива индексируются в фоне: архив за месяцы читается по участкам. */
+    m_sources->io([archive] { archive->setIndexing(true, true); });
+
     m_coreThread.start();
 
     core([this] { m_core->start(); });
@@ -284,25 +270,11 @@ Monitor::~Monitor()
     delete m_adapterWatcher;
     delete m_portWatcher;
 
-    /* Сокеты, захват, порты и файл закрываются в своём потоке; дожидаемся этого. */
-    io([this] {
-        m_udp->stop();
-        m_hsr->closeAll();
-        m_serial->closeAll();
-        m_archive->close();
-    });
+    /* Сначала источники и архив: после них в разбор больше ничего не придёт. */
+    m_sources.reset();
 
-    m_ioThread.quit();
-    m_ioThread.wait();
     m_coreThread.quit();
     m_coreThread.wait();
-}
-
-/* Выполняет f в потоке ввода-вывода и дожидается конца. */
-template <class F>
-void Monitor::io(F &&f) const
-{
-    QMetaObject::invokeMethod(m_archive, std::forward<F>(f), Qt::BlockingQueuedConnection);
 }
 
 /* Отправляет f в поток разбора, не дожидаясь. */
@@ -314,94 +286,63 @@ void Monitor::core(F &&f)
 
 void Monitor::openUdp(const quint16 port)
 {
-    UdpSource *udp = m_udp;
-
-    QMetaObject::invokeMethod(udp, [udp, port] { udp->start(port); }, Qt::QueuedConnection);
+    m_sources->openUdp(port);
 }
 
 void Monitor::closeUdp()
 {
-    UdpSource *udp = m_udp;
-
-    QMetaObject::invokeMethod(udp, [udp] { udp->stop(); }, Qt::QueuedConnection);
+    m_sources->closeUdp();
 }
 
 void Monitor::setHsrUdpPort(const quint16 port)
 {
-    HsrSource *hsr = m_hsr;
-
-    QMetaObject::invokeMethod(hsr, [hsr, port] { hsr->setPort(port); }, Qt::QueuedConnection);
+    m_sources->setHsrUdpPort(port);
 }
 
 void Monitor::openAdapter(const QString &id, const QString &description)
 {
-    HsrSource *hsr = m_hsr;
-    const QString label = description.isEmpty() ? id : description;
-
-    QMetaObject::invokeMethod(hsr, [hsr, id, label] { hsr->openAdapter(id, label); }, Qt::QueuedConnection);
+    m_sources->openAdapter(id, description.isEmpty() ? id : description);
 }
 
 void Monitor::closeAdapter(const QString &id)
 {
-    HsrSource *hsr = m_hsr;
-
-    QMetaObject::invokeMethod(hsr, [hsr, id] { hsr->closeAdapter(id); }, Qt::QueuedConnection);
+    m_sources->closeAdapter(id);
 }
 
 void Monitor::openSerial(const QString &port, const int baud)
 {
-    SerialSource *serial = m_serial;
-
-    QMetaObject::invokeMethod(serial, [serial, port, baud] { serial->openPort(port, baud); }, Qt::QueuedConnection);
+    m_sources->openSerial(port, baud);
 }
 
 void Monitor::closeSerial(const QString &port)
 {
-    SerialSource *serial = m_serial;
-
-    QMetaObject::invokeMethod(serial, [serial, port] { serial->closePort(port); }, Qt::QueuedConnection);
+    m_sources->closeSerial(port);
 }
 
 void Monitor::closeAllSources()
 {
-    UdpSource *udp = m_udp;
-    HsrSource *hsr = m_hsr;
-    SerialSource *serial = m_serial;
+    m_sources->closeAll();
+}
 
-    QMetaObject::invokeMethod(
-        udp,
-        [udp, hsr, serial] {
-            udp->stop();
-            hsr->closeAll();
-            serial->closeAll();
-        },
-        Qt::QueuedConnection);
+void Monitor::setAutoReconnect(const bool on)
+{
+    m_sources->setAutoReconnect(on);
+}
+
+bool Monitor::autoReconnect() const
+{
+    return m_sources->autoReconnect();
+}
+
+SerialSource *Monitor::serialSource() const
+{
+    return m_sources->serial();
 }
 
 void Monitor::feed(const QByteArray &payload, const quint32 srcIp, const quint16 srcPort, const quint16 dstPort,
                    const QString &source)
 {
-    Datagram d;
-
-    d.pcUs = monoNowUs();
-    d.source = source;
-    d.srcIp = srcIp;
-    d.srcPort = srcPort;
-    d.dstPort = dstPort;
-    d.payload = payload;
-
-    const QVector<Datagram> batch{d};
-    ArchiveWriter *archive = m_archive;
-    MonitorCore *core = m_core;
-
-    /* Через поток ввода-вывода: в архив и в разбор - тем же порядком, что от источников. */
-    QMetaObject::invokeMethod(
-        archive,
-        [archive, core, batch] {
-            archive->write(batch);
-            QMetaObject::invokeMethod(core, [core, batch] { core->onDatagrams(batch); }, Qt::QueuedConnection);
-        },
-        Qt::QueuedConnection);
+    m_sources->feed(payload, srcIp, srcPort, dstPort, source);
 }
 
 QVector<NetAdapter> Monitor::availableAdapters(QString *error)
@@ -449,9 +390,31 @@ bool Monitor::startArchive(const QString &path, QString *error)
     bool ok = false;
     QString text;
 
-    io([&] { ok = m_archive->open(path, monoNowUs(), &text); });
+    m_sources->io([&] { ok = m_sources->archive()->openFile(path, monoNowUs(), &text); });
 
     m_archivePath = ok ? path : QString();
+    m_archiveFolder.clear();
+
+    if (!ok && error) {
+        *error = text;
+    }
+
+    return ok;
+}
+
+bool Monitor::startArchiveFolder(const ArchiveFolderOptions &options, QString *error)
+{
+    bool ok = false;
+    QString text;
+    ArchiveStatus status;
+
+    m_sources->io([&] {
+        ok = m_sources->archive()->start(options, monoNowUs(), &text);
+        status = m_sources->archive()->status();
+    });
+
+    m_archivePath = ok ? status.file : QString();
+    m_archiveFolder = ok ? status.folder : QString();
 
     if (!ok && error) {
         *error = text;
@@ -462,16 +425,45 @@ bool Monitor::startArchive(const QString &path, QString *error)
 
 void Monitor::stopArchive()
 {
-    io([this] { m_archive->close(); });
+    m_sources->io([this] { m_sources->archive()->close(); });
 
     m_archivePath.clear();
+    m_archiveFolder.clear();
+}
+
+QStringList Monitor::archiveParts() const
+{
+    QStringList parts;
+
+    m_sources->io([&] { parts = m_sources->archive()->parts(); });
+
+    return parts;
+}
+
+ArchiveStatus Monitor::archiveStatus() const
+{
+    ArchiveStatus status;
+
+    m_sources->io([&] { status = m_sources->archive()->status(); });
+
+    return status;
+}
+
+void Monitor::setArchiveSpaceGuard(const qint64 minFreeBytes, const qint64 warnFreeBytes)
+{
+    m_sources->io([&] { m_sources->archive()->setSpaceLimits(minFreeBytes, warnFreeBytes); });
+}
+
+void Monitor::configureArchive(const std::function<void(ArchiveFolder *)> &f)
+{
+    m_sources->io([&] { f(m_sources->archive()); });
 }
 
 qint64 Monitor::archiveSize() const
 {
     qint64 size = -1;
 
-    io([&] { size = m_archive->size(); });
+    m_sources->io([&] { size = m_sources->writer()->size(); });
 
     return size;
 }
@@ -498,8 +490,10 @@ int Monitor::addMarkImpl(const qint64 startWallMs, const qint64 endWallMs, const
     int id = 0;
     QString message;
 
-    io([&] {
-        if (!m_archive->isRecording()) {
+    m_sources->io([&] {
+        ArchiveWriter *archive = m_sources->writer();
+
+        if (!archive->isRecording()) {
             message = QStringLiteral("архив не пишется");
             return;
         }
@@ -512,11 +506,11 @@ int Monitor::addMarkImpl(const qint64 startWallMs, const qint64 endWallMs, const
 
         /* Метка "сейчас" - по монотонным часам, точно; с заданным временем - по календарю. */
         if (startWallMs == 0) {
-            mark.start = monoNowUs() - m_archive->startMono();
+            mark.start = monoNowUs() - archive->startMono();
             mark.end = mark.start;
         } else {
-            mark.start = (startWallMs - m_archive->startWallMs()) * 1000;
-            mark.end = (endWallMs - m_archive->startWallMs()) * 1000;
+            mark.start = (startWallMs - archive->startWallMs()) * 1000;
+            mark.end = (endWallMs - archive->startWallMs()) * 1000;
         }
 
         if (qMin(mark.start, mark.end) < 0) {
@@ -524,7 +518,7 @@ int Monitor::addMarkImpl(const qint64 startWallMs, const qint64 endWallMs, const
             return;
         }
 
-        id = m_archive->addMark(mark, &message);
+        id = archive->addMark(mark, &message);
     });
 
     if (id == 0 && error) {
@@ -539,7 +533,7 @@ bool Monitor::setArchiveNote(const QString &note, QString *error)
     bool ok = false;
     QString message;
 
-    io([&] { ok = m_archive->setNote(note, &message); });
+    m_sources->io([&] { ok = m_sources->archive()->setNote(note, &message); });
 
     if (!ok && error) {
         *error = message;
