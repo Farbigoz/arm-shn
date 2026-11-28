@@ -195,7 +195,7 @@ private:
     QMap<int, utr::UtrData> m_liveUtrs;
     // Подтверждение обрыва ВОЛС по времени (FiberDiag.h): отображение и
     // живой контроль (реле) — раздельно
-    static constexpr int kFiberConfirmMs = 2000;
+    static constexpr int kFiberConfirmMs = 1000;
     mutable fiber::Confirm m_fiberConfirm;
     mutable fiber::Confirm m_liveFiberConfirm;
     QMap<int, bool> m_liveAlive;

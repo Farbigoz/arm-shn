@@ -1412,12 +1412,18 @@ void SchemeView::updateFiberHealth()
         if (!l.item) continue;
         const fiber::Link *fl = fr.find(l.moduleA, l.moduleB);
         const bool alarm = fl && fl->state == fiber::LinkState::Broken;
-        // норма — цвет/подсказка, записанные при построении сцены
-        const QColor want = alarm ? Theme::Err : l.baseColor;
-        if (l.item->pen().color() != want) {
+        // норма — цвет/подсказка, записанные при построении сцены;
+        // обрыв — ярко-красная утолщённая линия (не путать с magenta
+        // «нет данных» на портах карточек)
+        static const QColor kBroken(0xff, 0x17, 0x17);
+        const QColor want = alarm ? kBroken : l.baseColor;
+        const qreal width = alarm ? 6.0 : 3.0;
+        if (l.item->pen().color() != want || l.item->pen().widthF() != width) {
             QPen pen = l.item->pen();   // стиль (solid/dash) сохраняется
             pen.setColor(want);
+            pen.setWidthF(width);
             l.item->setPen(pen);
+            l.item->setZValue(alarm ? 5 : 2);
         }
         const QString tip = alarm
             ? l.baseTip + QStringLiteral("<br><span style='color:#ef5350'>")

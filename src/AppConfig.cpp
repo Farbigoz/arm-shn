@@ -154,6 +154,15 @@ AppConfig AppConfig::load(const QString &explicitPath)
                 "display.ttl_ms слишком мал (минимум 100 мс), "
                 "используется 5000");
     }
+    if (jd.contains(QStringLiteral("lane_ttl_ms"))) {
+        const int v = jd.value(QStringLiteral("lane_ttl_ms")).toInt(1000);
+        const bool ok = v >= 200 && v <= 60000;
+        cfg.laneTtlMs = ok ? v : 1000;
+        if (!ok)
+            cfg.warnings << QStringLiteral(
+                "display.lane_ttl_ms вне диапазона 200..60000, "
+                "используется 1000");
+    }
     if (jd.contains(QStringLiteral("adc_to_ma"))) {
         const double v = jd.value(QStringLiteral("adc_to_ma")).toDouble(0.1);
         if (v > 0.0 && v <= 100.0)

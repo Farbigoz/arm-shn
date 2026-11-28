@@ -68,6 +68,7 @@ struct AppConfig {
     // инверсия: 0=ВОЛС 2, 1=ВОЛС 1, прошивка v1.0.3; false — прямой)
     bool   laneidInverted = true;
     int    ttlMs   = 5000;   // TTL телеметрии, мс
+    int    laneTtlMs = 1000; // пропажа копии кадра HSR (обрыв ВОЛС), мс
     double adcToMa = 0.1;    // мА на единицу АЦП
     int    adcLo   = 50;     // ступень «малый ток», ед. АЦП
     int    adcHi   = 300;    // ступень «большой ток», ед. АЦП

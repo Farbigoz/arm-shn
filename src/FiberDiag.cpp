@@ -61,7 +61,8 @@ QStringList Result::brokenReasons() const
     return out;
 }
 
-NodeView nodeView(const utr::UtrData *d, quint64 nowMs, int ttlMs)
+NodeView nodeView(const utr::UtrData *d, quint64 nowMs, int ttlMs,
+                  int laneTtlMs)
 {
     NodeView v;
     if (!d)
@@ -69,7 +70,12 @@ NodeView nodeView(const utr::UtrData *d, quint64 nowMs, int ttlMs)
     v.alive = utr::utrAlive(*d, nowMs, ttlMs);
     v.known = d->laneAliveMs[0] != 0 || d->laneAliveMs[1] != 0;
     for (int lane = 0; lane < 2; ++lane)
-        v.seen[lane] = utr::laneAlive(*d, lane, nowMs, ttlMs);
+        v.seen[lane] = utr::laneAlive(*d, lane, nowMs, laneTtlMs);
+    // Ни одна копия не доходит (УТР выключен/отрезан): таймаут копий
+    // короче общего TTL, и до «НЕТ ДАННЫХ» УТР ещё «жив» — в сравнении
+    // соседей такой УТР не участвует (иначе ложный обрыв рядом с ним)
+    if (v.known && !v.seen[0] && !v.seen[1])
+        v.alive = false;
     return v;
 }
 
@@ -87,14 +93,14 @@ int armLinkIndex(const QVector<int> &ring, int armA, int armB)
 }
 
 Result evaluate(const QVector<int> &ring, const QMap<int, utr::UtrData> &utrs,
-                quint64 nowMs, int ttlMs, int armIndex)
+                quint64 nowMs, int ttlMs, int laneTtlMs, int armIndex)
 {
     QVector<NodeView> views;
     views.reserve(ring.size());
     for (int m : ring) {
         const auto it = utrs.constFind(m);
         views << nodeView(it == utrs.constEnd() ? nullptr : &it.value(),
-                          nowMs, ttlMs);
+                          nowMs, ttlMs, laneTtlMs);
     }
     return evaluateViews(ring, views, armIndex);
 }

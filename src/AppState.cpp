@@ -78,8 +78,11 @@ fiber::Result AppState::fiberHealth() const
 {
     const QVector<int> ring = ringModules();
     const quint64 now = nowMs();
+    // Воспроизведение архива: lane не записывается — короткий таймаут
+    // копий не применяем (там свои, расширенные TTL)
+    const int laneTtl = isPlaybackMode() ? ttlForMode() : m_settings.laneTtlMs;
     return m_fiberConfirm.apply(
-        fiber::evaluate(ring, m_utrs, now, ttlForMode(),
+        fiber::evaluate(ring, m_utrs, now, ttlForMode(), laneTtl,
                         fiber::armLinkIndex(ring, m_scheme.armLinkA,
                                             m_scheme.armLinkB)),
         now, kFiberConfirmMs);
@@ -91,6 +94,7 @@ fiber::Result AppState::liveFiberHealth() const
     const quint64 now = QDateTime::currentMSecsSinceEpoch();
     return m_liveFiberConfirm.apply(
         fiber::evaluate(ring, m_liveUtrs, now, m_settings.ttlMs,
+                        m_settings.laneTtlMs,
                         fiber::armLinkIndex(ring, m_scheme.armLinkA,
                                             m_scheme.armLinkB)),
         now, kFiberConfirmMs);

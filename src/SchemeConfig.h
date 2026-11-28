@@ -35,6 +35,10 @@ struct SchemeSettings {
     // laneid 0 = порт ВОЛС 1, laneid 1 = порт ВОЛС 2. Настраивается
     // в конфигурационном файле: display.laneid_inverted
     bool   laneidInverted = true;
+    // Копия кадра HSR (lane A/B) считается пропавшей, если её нет дольше
+    // laneTtlMs (обрыв ВОЛС, FiberDiag.h). Копии идут ~40 раз в секунду,
+    // поэтому таймаут много меньше общего TTL «УТР нет данных».
+    int    laneTtlMs = 1000;
     // IP-адреса УТР (module → «10.250.0.N»); заполняется из файла
     // конфигурации приложения и/или из схемы перегона
     QMap<int, QString> utrIps;

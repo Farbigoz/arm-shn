@@ -79,7 +79,8 @@ struct NodeView {
     bool seen[2] = {false, false};  // копия lane 0 / lane 1 приходит (TTL)
 };
 
-NodeView nodeView(const utr::UtrData *d, quint64 nowMs, int ttlMs);
+NodeView nodeView(const utr::UtrData *d, quint64 nowMs, int ttlMs,
+                  int laneTtlMs);
 
 // Индекс участка АРМ: участок i соединяет ring[i] и ring[(i+1) % N].
 // armA/armB — адреса УТР концов участка (в любом порядке); не заданы или
@@ -88,9 +89,10 @@ int armLinkIndex(const QVector<int> &ring, int armA, int armB);
 
 // ring — модули УТР в порядке кольца (схема слева направо).
 // utrs — состояние УТР по адресу модуля (отсутствующий = нет данных).
+// ttlMs — «УТР жив», laneTtlMs — «копия A/B приходит».
 // armIndex — участок АРМ (armLinkIndex); -1 — замыкающая линия.
 Result evaluate(const QVector<int> &ring, const QMap<int, utr::UtrData> &utrs,
-                quint64 nowMs, int ttlMs, int armIndex = -1);
+                quint64 nowMs, int ttlMs, int laneTtlMs, int armIndex = -1);
 
 // То же по готовым NodeView (для автотестов логики)
 Result evaluateViews(const QVector<int> &ring, const QVector<NodeView> &views,

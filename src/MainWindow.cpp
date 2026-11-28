@@ -866,6 +866,7 @@ void MainWindow::applyConfigToSettings()
         // Конфигурационного файла нет — оставляем значения схемы
     } else {
         st.ttlMs   = m_appCfg.ttlMs;
+        st.laneTtlMs = m_appCfg.laneTtlMs;
         st.laneidInverted = m_appCfg.laneidInverted;   // Раунд 50 (П2)
         st.adcToMa = m_appCfg.adcToMa;
         st.adcLo   = m_appCfg.adcLo;

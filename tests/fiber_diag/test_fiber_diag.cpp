@@ -172,6 +172,22 @@ int main()
         check("подтверждение: восстановление сразу", !r.anyBroken());
     }
 
+    {   // УТР 6 выключен: копий нет уже 1 с, а общий TTL (5 с) не истёк
+        QMap<int, utr::UtrData> utrs;
+        const quint64 now = 100000;
+        for (int m = 1; m <= 12; ++m) {
+            utr::UtrData d;
+            d.module = m;
+            const quint64 last = (m == 6) ? now - 2000 : now - 10;
+            d.lastUpdateMs = last;
+            d.laneAliveMs[0] = d.laneAliveMs[1] = last;
+            utrs.insert(m, d);
+        }
+        const fiber::Result r = fiber::evaluate(ring, utrs, now, 5000, 1000);
+        check("УТР 6 молчит 2 с (TTL 5 с, копии 1 с): обрывов нет",
+              !r.anyBroken());
+    }
+
     std::printf(g_fail ? "FAILED: %d\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
