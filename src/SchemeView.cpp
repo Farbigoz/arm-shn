@@ -593,6 +593,14 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
                  QStringLiteral("Отдельная линия ВОЛС: %1 (ВОЛС 2) → %2 "
                                 "(ВОЛС 1)").arg(nodeLabel(a), nodeLabel(b)),
                  qMakePair(a.item->module(), b.item->module()));
+        // АРМ на ПОСЛЕДНЕЙ станции: её линия порта 2 — замыкающая линия
+        // станция — станция; ответвитель АРМ — на ней, у станции
+        if (cfg.objects[a.objIdx].arm) {
+            m_armUtrBottom = rows[a.row].top + UtrOff + UtrItem::H;
+            armCross = QPointF(qMin(a.x + UtrItem::W + 30.0, exitX - 20.0), pa);
+            armColTop = qMax(armColTop, rows[a.row].top + UtrOff
+                                         + UtrItem::H + 10.0);
+        }
         // Раунд 44 (П4): кроссы замыкающей — НА СЕГМЕНТАХ линии:
         // a — на горизонтали pa; b — на горизонтали ПОДХОДА у порта
         // ВОЛС 1 Новой (кламп к рамке, внутри рамки — на линии)
@@ -633,9 +641,10 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
                 return cfg.objects.first();
             }();
             qreal blockX = -1.0;
-            for (int oi : rows[0].objects)
-                if (cfg.objects[oi].arm && oi < geoms.size())
-                    blockX = geoms[oi].utrX.first() + UtrItem::W / 2.0;
+            for (const RowGeom &rg : rows)
+                for (int oi : rg.objects)
+                    if (cfg.objects[oi].arm && oi < geoms.size())
+                        blockX = geoms[oi].utrX.first() + UtrItem::W / 2.0;
             Q_UNUSED(armObj);
             drawArmColumn(armCross, armColTop, blockX);
         }
@@ -2248,6 +2257,13 @@ void SchemeView::rebuildConnections()
                  QStringLiteral("Отдельная линия ВОЛС: %1 (ВОЛС 2) → %2 "
                                  "(ВОЛС 1)").arg(nodeLabel(a), nodeLabel(b)),
                  qMakePair(a.item->module(), b.item->module()));
+        // АРМ на ПОСЛЕДНЕЙ станции: ответвитель — на замыкающей линии
+        if (cfg.objects[a.objIdx].arm) {
+            armCross = QPointF(qMin(a.x + UtrMiniItem::W + 24.0, exitX - 20.0),
+                               pa);
+            armColTop = qMax(armColTop, rows[a.row].top + MiniUtrOff
+                                         + UtrMiniItem::H + 16.0);
+        }
         // Раунд 44 (П4): кроссы замыкающей — НА СЕГМЕНТАХ линии:
         // a — на горизонтали pa (кламп в [a.x+W+7 .. exitX]);
         // b — НА ВЕРТИКАЛИ bGapX при y=pb (у порта ВОЛС 1 Новой)
