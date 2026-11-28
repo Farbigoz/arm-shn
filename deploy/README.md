@@ -16,4 +16,11 @@ systemctl --user daemon-reload && systemctl --user enable arm_shn.service
 
 Обновление: `~/arm-shn/scripts/update.sh` — git pull, сборка, `setcap`, перезапуск службы.
 
-Журнал службы: `journalctl --user -u arm_shn -f`. Архив: `/home/user/arm-shn-archive` (`archive.folder` в `config/arm-shn.json`).
+Журнал службы: `journalctl --user -u arm_shn -f`.
+
+Архив (с v1.1.0 — формат unimon): `/home/user/arm-shn-archive/unimon`, часовые части
+`arm-shn_ГГГГ-ММ-ДД_чч-мм-сс.umrec` (сжатие, одна копия кадра HSR), ~0,9 ГБ в сутки.
+Старые части удаляются сами по `max_gb` / `retention_days` / `min_free_gb`
+(секция `archive` в `config/arm-shn.json`). Открыть: панель воспроизведения АРМ-ШН или
+unimon — «Захват → Открыть папку архива…». Проверка файла:
+`cmake --build build --target umrec_check && build/umrec_check <файл.umrec>`.

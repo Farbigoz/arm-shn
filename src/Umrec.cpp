@@ -3,9 +3,12 @@
 
 #include "Umrec.h"
 
+#include "unimon/io/recorder.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QtEndian>
 
 #include <cstring>
@@ -191,6 +194,15 @@ void UmrecWriter::writeKnownSchema(const QByteArray &schemaMessage)
 }
 
 // --- UmrecReader -------------------------------------------------------------
+// Чтение — библиотекой unimon (um::RecordReader): UMREC1 (прежние захваты
+// АРМ-ШН и unimon) и UMREC2 (сжатые блоки — архив АРМ-ШН с v1.1.0).
+
+struct UmrecReader::Impl {
+    um::RecordReader reader;
+    qint64 fileSize = 0;
+    quint64 totalRecords = 0;   // UMREC2: сумма по оглавлению блоков
+    quint64 bytesV1 = 0;        // UMREC1: точная позиция (записи не сжаты)
+};
 
 UmrecReader::~UmrecReader()
 {
@@ -200,88 +212,68 @@ UmrecReader::~UmrecReader()
 bool UmrecReader::open(const QString &path, QString *error)
 {
     close();
-
-    QFile *f = new QFile(path);
-    if (!f->open(QIODevice::ReadOnly)) {
+    auto *impl = new Impl;
+    QString err;
+    if (!impl->reader.open(path, &err)) {
         if (error)
-            *error = f->errorString();
-        delete f;
+            *error = err.isEmpty()
+                ? QStringLiteral("это не файл записи unimon (.umrec)") : err;
+        delete impl;
         return false;
     }
-
-    const QByteArray header = f->read(kFileHeaderSize);
-    if (header.size() != kFileHeaderSize
-        || std::memcmp(header.constData(), kMagic, sizeof(kMagic)) != 0) {
-        if (error)
-            *error = QStringLiteral("это не файл записи unimon (.umrec)");
-        delete f;
-        return false;
-    }
-
-    const char *p = header.constData() + sizeof(kMagic);
-    m_info.startWallMs = get<qint64>(p);
-    m_info.startMonoUs = get<qint64>(p);
+    impl->fileSize = QFileInfo(path).size();
+    for (const um::RecordBlock &b : impl->reader.blocks())
+        impl->totalRecords += b.records;
+    impl->bytesV1 = kFileHeaderSize;
+    m_info.startWallMs = impl->reader.startWallMs();
+    m_info.startMonoUs = impl->reader.startMonoUs();
     m_damaged = false;
     m_datagrams = 0;
-
-    m_file = f;
+    m_impl = impl;
     m_path = path;
     return true;
 }
 
 void UmrecReader::close()
 {
-    if (!m_file)
-        return;
-    m_file->close();
-    delete m_file;
-    m_file = nullptr;
+    delete m_impl;
+    m_impl = nullptr;
 }
 
 bool UmrecReader::next(UmrecDatagram &out)
 {
-    if (!m_file)
+    if (!m_impl)
         return false;
-
-    const QByteArray sizeRaw = m_file->read(4);
-    if (sizeRaw.isEmpty())
-        return false;                     // конец файла
-
-    // Дальше любой отказ — уже не конец файла, а обрыв или порча.
-    m_damaged = true;
-
-    if (sizeRaw.size() != 4)
+    um::Datagram d;
+    if (!m_impl->reader.next(d)) {
+        m_damaged = m_impl->reader.damaged();
         return false;
-
-    const quint32 size = qFromLittleEndian<quint32>(sizeRaw.constData());
-    if (size < static_cast<quint32>(kRecordFixedSize) || size > kMaxRecordSize)
-        return false;
-
-    const QByteArray record = m_file->read(static_cast<int>(size));
-    if (record.size() != static_cast<int>(size))
-        return false;
-
-    const char *p = record.constData();
-    out.pcUs = get<qint64>(p);
-    out.srcIp = get<quint32>(p);
-    out.srcPort = get<quint16>(p);
-    out.dstPort = get<quint16>(p);
-
-    const int sourceSize = get<quint16>(p);
-    const int rest = static_cast<int>(size) - kRecordFixedSize;
-    if (sourceSize > rest)
-        return false;
-
-    out.source = QString::fromUtf8(p, sourceSize);
-    out.payload = QByteArray(p + sourceSize, rest - sourceSize);
-    out.knownSchema = (out.source == umrecKnownSchemaSource());
-    m_damaged = false;
+    }
+    out.pcUs = d.pcUs;
+    out.source = d.source;
+    out.srcIp = d.srcIp;
+    out.srcPort = d.srcPort;
+    out.dstPort = d.dstPort;
+    out.payload = d.payload;
+    out.knownSchema = um::isKnownSchema(d);
     ++m_datagrams;
+    if (m_impl->reader.version() == 1)
+        m_impl->bytesV1 += 4 + kRecordFixedSize
+                           + quint64(d.source.toUtf8().size())
+                           + quint64(d.payload.size());
     return true;
 }
 
-// v1.0.4: сколько байт прочитано (для прогресса фонового скана)
+// Сколько байт прочитано (для прогресса фонового скана): UMREC1 — точно,
+// UMREC2 — по доле прочитанных записей от числа записей в оглавлении
 quint64 UmrecReader::bytesRead() const
 {
-    return m_file ? quint64(m_file->pos()) : 0;
+    if (!m_impl)
+        return 0;
+    if (m_impl->reader.version() == 1)
+        return m_impl->bytesV1;
+    if (m_impl->totalRecords == 0)
+        return 0;
+    const double f = qMin(1.0, double(m_datagrams) / double(m_impl->totalRecords));
+    return quint64(f * double(m_impl->fileSize));
 }

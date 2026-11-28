@@ -130,6 +130,7 @@ private:
     QLabel *m_pos = nullptr;
 
     QStringList m_files;      // плоский список файлов архива по порядку
+    QVector<qint64> m_fileStart;  // начало каждого файла (мс от 1970), по времени
     int m_curFile = -1;       // индекс открытого файла в m_files
     bool m_dragging = false;  // пользователь тянет ползунок
 };

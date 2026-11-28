@@ -9,6 +9,10 @@
 #include <QDateTimeEdit>
 #include <QDir>
 #include <QFileDialog>
+#include "ArchiveRecorder.h"
+
+#include <algorithm>
+#include <QMap>
 #include <QFileInfo>
 #include <QFont>
 #include <QHBoxLayout>
@@ -251,31 +255,100 @@ PlaybackPanel::PlaybackPanel(AppState *state, QWidget *parent)
     updateButtons();
 }
 
+namespace {
+// Файл архива для списка воспроизведения
+struct ArchiveEntry {
+    QString path;
+    qint64  startMs = 0;
+    bool    part = false;   // часть архива unimon (иначе часовой .utrar)
+};
+
+// Начало части архива unimon по имени arm-shn_ГГГГ-ММ-ДД_чч-мм-сс[_N].umrec
+// (местное время начала части, docs/library.md «Имена частей»)
+qint64 partStartFromName(const QString &fileName)
+{
+    const QString prefix = ArchiveRecorder::prefix() + QLatin1Char('_');
+    if (!fileName.startsWith(prefix) || !fileName.endsWith(QStringLiteral(".umrec")))
+        return -1;
+    const QString stamp = fileName.mid(prefix.size(), 19);   // ГГГГ-ММ-ДД_чч-мм-сс
+    const QDateTime dt = QDateTime::fromString(stamp,
+                                               QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
+    return dt.isValid() ? dt.toMSecsSinceEpoch() : -1;
+}
+
+QList<ArchiveEntry> collectArchive(const QString &root, const QString &partsDir)
+{
+    QList<ArchiveEntry> out;
+    // Прежний архив: <корень>/ГГГГ-ММ-ДД/ЧЧh.utrar
+    for (const QString &day : ArchiveReader::listDayFolders(root)) {
+        const QDate d = QDate::fromString(day, QStringLiteral("yyyy-MM-dd"));
+        for (const QString &f : ArchiveReader::listHourFiles(QDir(root).filePath(day))) {
+            ArchiveEntry e;
+            e.path = QFileInfo(QDir(root).filePath(day + QLatin1Char('/') + f))
+                         .absoluteFilePath();
+            e.startMs = QDateTime(d, QTime(f.left(2).toInt(), 0)).toMSecsSinceEpoch();
+            out << e;
+        }
+    }
+    // Архив unimon: части в <корень>/unimon
+    const QDir pd(partsDir);
+    const QFileInfoList parts = pd.entryInfoList(
+        QStringList(ArchiveRecorder::prefix() + QStringLiteral("_*.umrec")),
+        QDir::Files, QDir::Name);
+    for (const QFileInfo &fi : parts) {
+        const qint64 start = partStartFromName(fi.fileName());
+        if (start < 0 || fi.size() < 64)
+            continue;
+        ArchiveEntry e;
+        e.path = fi.absoluteFilePath();
+        e.startMs = start;
+        e.part = true;
+        out << e;
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const ArchiveEntry &a, const ArchiveEntry &b) {
+                         return a.startMs < b.startMs;
+                     });
+    return out;
+}
+} // namespace
+
 void PlaybackPanel::refreshTree()
 {
     m_tree->clear();
     m_files.clear();
+    m_fileStart.clear();
     m_curFile = -1;
-    const QString root = m_state->archiveRoot();
-    const auto days = ArchiveReader::listDayFolders(root);
-    for (const QString &day : days) {
-        auto *dayItem = new QTreeWidgetItem(m_tree);
-        dayItem->setText(0, day);
-        const auto files = ArchiveReader::listHourFiles(
-            QDir(root).filePath(day));
-        for (const QString &f : files) {
-            auto *fi = new QTreeWidgetItem(dayItem);
-            const int hh = f.left(2).toInt();
-            fi->setText(0, QStringLiteral("%1:00–%2:00")
-                        .arg(hh, 2, 10, QChar('0'))
-                        .arg(hh + 1, 2, 10, QChar('0')));
-            const QString fp = QFileInfo(
-                QDir(root).filePath(day + QLatin1Char('/') + f))
-                .absoluteFilePath();
-            fi->setData(0, Qt::UserRole, fp);
-            fi->setToolTip(0, f);
-            m_files.append(fp);
+    const QList<ArchiveEntry> entries =
+        collectArchive(m_state->archiveRoot(), m_state->unimonArchiveFolder());
+    QMap<QString, QTreeWidgetItem *> days;
+    for (int i = 0; i < entries.size(); ++i) {
+        const ArchiveEntry &e = entries.at(i);
+        const QDateTime start = QDateTime::fromMSecsSinceEpoch(e.startMs);
+        const QString day = start.toString(QStringLiteral("yyyy-MM-dd"));
+        QTreeWidgetItem *dayItem = days.value(day, nullptr);
+        if (!dayItem) {
+            dayItem = new QTreeWidgetItem(m_tree);
+            dayItem->setText(0, day);
+            days.insert(day, dayItem);
         }
+        // Конец: начало следующего файла (часть ещё пишется — «…»);
+        // часовой .utrar — ровно час
+        QString endText;
+        if (!e.part)
+            endText = start.addSecs(3600).toString(QStringLiteral("HH:mm"));
+        else if (i + 1 < entries.size())
+            endText = QDateTime::fromMSecsSinceEpoch(entries.at(i + 1).startMs)
+                          .toString(QStringLiteral("HH:mm"));
+        else
+            endText = QStringLiteral("…");
+        auto *fi = new QTreeWidgetItem(dayItem);
+        fi->setText(0, QStringLiteral("%1–%2")
+                           .arg(start.toString(QStringLiteral("HH:mm")), endText));
+        fi->setData(0, Qt::UserRole, e.path);
+        fi->setToolTip(0, QFileInfo(e.path).fileName());
+        m_files.append(e.path);
+        m_fileStart.append(e.startMs);
     }
     m_tree->expandAll();
 
@@ -302,7 +375,7 @@ void PlaybackPanel::onOpenFile()
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("Открыть файл архива / захвата"),
         m_state->archiveRoot(),
-        QStringLiteral("Архив АРМ-ШН и захват unimon (*.utrar *.umrec)"));
+        QStringLiteral("Архив АРМ-ШН: части unimon и прежний .utrar (*.umrec *.utrar)"));
     if (path.isEmpty()) return;
     openAndPlay(path);
 }
@@ -461,37 +534,16 @@ void PlaybackPanel::onSpeedChanged(int idx)
     m_state->playback()->setSpeed(s);
 }
 
-// Индекс часового файла архива для заданного времени. Имя файла —
-// <корень>/ГГГГ-ММ-ДД/ЧЧh.utrar, покрывает час [ЧЧ:00, ЧЧ+1:00).
-// Точное попадание — сразу; иначе последний файл, начавшийся раньше
-// (состояние на момент времени образуют данные этого файла); время
-// раньше всех файлов — первый файл.
+// Индекс файла архива для заданного времени: файл, в интервал которого
+// [начало, начало следующего) попадает время; время раньше всех — первый.
 int PlaybackPanel::fileIndexForTime(qint64 wallMs) const
 {
-    struct Range { int idx; qint64 start; };
-    QList<Range> ranges;
-    for (int i = 0; i < m_files.size(); ++i) {
-        const QFileInfo fi(m_files.at(i));
-        const QDate day = QDate::fromString(
-            fi.dir().dirName(), QStringLiteral("yyyy-MM-dd"));
-        bool ok = false;
-        const int hh = fi.completeBaseName().left(2).toInt(&ok);
-        if (!day.isValid() || !ok || hh < 0 || hh > 23)
-            continue;
-        const QDateTime start(day, QTime(hh, 0));
-        if (!start.isValid())
-            continue;
-        ranges.append({ i, start.toMSecsSinceEpoch() });
-    }
-    if (ranges.isEmpty())
+    if (m_fileStart.isEmpty())
         return -1;
-    for (const Range &r : ranges)
-        if (wallMs >= r.start && wallMs < r.start + 3600000)
-            return r.idx;                      // час файла накрывает время
-    int best = ranges.first().idx;
-    for (const Range &r : ranges)
-        if (r.start <= wallMs)
-            best = r.idx;                      // последний начавшийся раньше
+    int best = 0;
+    for (int i = 0; i < m_fileStart.size(); ++i)
+        if (m_fileStart.at(i) <= wallMs)
+            best = i;                          // последний начавшийся раньше
     return best;
 }
 

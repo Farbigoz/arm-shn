@@ -18,8 +18,9 @@ AppState::AppState(QObject *parent)
     // Коалесценция обновлений живых данных (см. flushLiveDirty)
     m_liveFlush.setInterval(80);
     connect(&m_liveFlush, &QTimer::timeout, this, &AppState::flushLiveDirty);
-    // Монотонные часы для меток времени .umrec (pcUs)
-    m_monoUs.start();
+    // Сообщения архива (часть начата/удалена, мало места) — в журнал
+    connect(&m_recorder, &ArchiveRecorder::message,
+            this, &AppState::eventMessage);
 }
 
 void AppState::setScheme(const SchemeConfig &cfg)
@@ -437,9 +438,15 @@ void AppState::rebaseAliveToDisplayed()
         m_alive[it.key()] = utr::utrAlive(it.value(), vnow, ttl);
 }
 
+QString AppState::unimonArchiveFolder() const
+{
+    return m_archiveRoot.isEmpty() ? QString()
+                                   : m_archiveRoot + QStringLiteral("/unimon");
+}
+
 void AppState::setRecording(bool on)
 {
-    if (on == m_writer.isActive())
+    if (on == m_recording)
         return;
     if (on) {
         if (m_archiveRoot.isEmpty()) {
@@ -447,165 +454,81 @@ void AppState::setRecording(bool on)
                 "Запись не включена: не задан каталог архива"));
             return;
         }
-        if (!m_writer.start(m_archiveRoot, m_scheme.name)) {
+        // Архив unimon: папка частей UMREC2 с кольцом и сторожем места
+        ArchiveRecorder::Options o;
+        o.folder = unimonArchiveFolder();
+        o.maxBytes = m_archiveMaxBytes;
+        o.maxDays = m_archiveMaxDays;
+        o.minFreeBytes = m_archiveMinFree;
+        o.warnFreeBytes = m_archiveMinFree + (3LL << 30);
+        QString err;
+        if (!m_recorder.start(o, &err)) {
             emit eventMessage(QStringLiteral(
-                "Не удалось создать архив в %1").arg(m_archiveRoot));
+                "Не удалось начать запись архива в %1: %2")
+                .arg(o.folder, err));
             return;
         }
-        m_writer.recordNetEvent(2, 0);
-        // Захват .umrec (unimon): стартует вместе с основным архивом
-        m_monoUs.start();
-        if (m_umrec.ensureOpen(m_archiveRoot + QStringLiteral("/umrec"),
-                                m_monoUs.nsecsElapsed() / 1000)) {
-            emit eventMessage(QStringLiteral(
-                "Захват .umrec (unimon): %1")
-                .arg(m_umrec.path()));
-            // Метки/note файла часа (см. UmrecMarks.h): привязка
-            // к файлу, описание (схема перегона — как setArchiveNote
-            // в library.md) и метка начала захвата
-            umrecSyncMarksToFile();
-            umrecSetNote(QStringLiteral("АРМ-ШН: захват телеметрии УТР, "
-                                        "перегон «%1»")
-                             .arg(m_scheme.name));
-            umrecAddMark(QStringLiteral("начало захвата"));
+        m_recording = true;
+        m_recorder.setNote(QStringLiteral("АРМ-ШН: захват телеметрии УТР, "
+                                          "перегон «%1»").arg(m_scheme.name));
+        m_recorder.addMark(QStringLiteral("начало захвата"));
+        emit eventMessage(QStringLiteral(
+            "Начата запись архива (формат unimon): %1 — предел %2 ГБ%3")
+            .arg(o.folder)
+            .arg(double(o.maxBytes) / double(1LL << 30), 0, 'f', 1)
+            .arg(o.maxDays > 0
+                 ? QStringLiteral(", хранение %1 сут.").arg(o.maxDays)
+                 : QString()));
+        // Прежний архив .utrar — только по настройке (archive.legacy_utrar)
+        if (m_legacyUtrar) {
+            if (m_writer.start(m_archiveRoot, m_scheme.name)) {
+                m_writer.recordNetEvent(2, 0);
+                emit eventMessage(QStringLiteral(
+                    "Запись прежнего архива .utrar: %1")
+                    .arg(m_writer.currentFilePath()));
+            } else {
+                emit eventMessage(QStringLiteral(
+                    "Не удалось создать архив .utrar в %1").arg(m_archiveRoot));
+            }
         }
-        emit eventMessage(QStringLiteral("Начата запись архива: %1")
-                         .arg(m_writer.currentFilePath()));
     } else {
-        const QString f = m_writer.currentFilePath();
-        m_writer.stop();
-        const QString uf = m_umrec.path();
-        m_umrec.stop();
-        umrecCloseMarks();
-        emit eventMessage(QStringLiteral("Запись архива остановлена: %1").arg(f));
-        if (!uf.isEmpty())
-            emit eventMessage(QStringLiteral(
-                "Захват .umrec остановлен: %1").arg(uf));
+        const QString part = m_recorder.currentPart();
+        m_recorder.stop();
+        if (m_writer.isActive())
+            m_writer.stop();
+        m_recording = false;
+        emit eventMessage(QStringLiteral("Запись архива остановлена: %1")
+                          .arg(part));
     }
 }
 
 void AppState::recordRawDatagram(const QByteArray &payload, quint32 srcIp,
                                  quint16 srcPort, quint16 dstPort)
 {
-    // Захват .umrec пишется одновременно с основным архивом (.utar):
-    // тот же переключатель записи, тот же каталог (подкаталог umrec/,
-    // часовая ротация). Сырой поток — «как в unimon»: файлы взаимно
-    // совместимы.
-    if (!m_writer.isActive() || payload.isEmpty())
+    // Сырой поток в архив unimon (дубли HSR уже отсеяны UdpTelemetry)
+    if (!m_recording || payload.isEmpty())
         return;
-    if (m_monoUs.isValid() == false)
-        m_monoUs.start();
-    if (!m_umrec.ensureOpen(m_archiveRoot + QStringLiteral("/umrec"),
-                            m_monoUs.nsecsElapsed() / 1000)) {
-        // Ошибка создания файла часа — один раз сообщить, не спамить
-        static qint64 s_lastErrMs = 0;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - s_lastErrMs > 60000) {
-            s_lastErrMs = now;
-            emit eventMessage(QStringLiteral(
-                "Захват .umrec: не удалось открыть файл записи"));
-        }
-        return;
-    }
-    // Часовая ротация: метки ведутся для ТЕКУЩЕГО файла часа (как
-    // ArchiveWriter unimon: «Рядом с файлом ведётся файл меток»)
-    umrecSyncMarksToFile();
-    m_umrec.writeDatagram(payload, srcIp, srcPort, dstPort,
-                          m_monoUs.nsecsElapsed() / 1000);
+    m_recorder.writeDatagram(payload, srcIp, srcPort, dstPort);
 }
 
 void AppState::noteSchemaMessage(int source, const QByteArray &msg)
 {
-    // Последняя собранная схема источника: вписывается в начало
-    // каждого нового файла часа .umrec (writeKnownSchema), чтобы файл
-    // разбирался с первой записи без рассылки схемы внутри файла
+    // Схемы в начало каждой части архива вписывает um::ArchiveWriter сам
+    // (запоминает их из проходящего потока); здесь — только учёт
     m_lastSchemaMsg[source] = msg;
-    m_umrec.setKnownSchemas(m_lastSchemaMsg);
-}
-
-// Привязать хранилище меток к ТЕКУЩЕМУ файлу часа .umrec (вызывается
-// после ensureOpen — в том числе при часовой ротации). Файл меток —
-// рядом с файлом часа: <файл>.umrec.marks.json (как MarkStore::markFileFor
-// unimon). Уже существующий файл меток (перезапуск АРМ внутри часа)
-// дозагружается: нумерация меток продолжается, чужие метки не трогаем.
-void AppState::umrecSyncMarksToFile()
-{
-    const QString path = m_umrec.path();
-    if (path.isEmpty()) {
-        umrecCloseMarks();
-        return;
-    }
-    if (m_umrecMarks && m_umrecMarks->path == path)
-        return;                     // файл часа не сменился
-
-    // Новый файл часа: прежние метки уже сохранены (save при каждом add),
-    // открываем контекст нового
-    umrecCloseMarks();
-    m_umrecMarks.reset(new UmrecMarksCtx);
-    m_umrecMarks->path = path;
-    m_umrecMarks->store.load(UmrecMarkStore::markFileFor(path));
-}
-
-// Закрыть контекст меток (остановка записи, смена корня архива):
-// хранилище уже сохранено на диск каждым add/setNote.
-void AppState::umrecCloseMarks()
-{
-    m_umrecMarks.reset();
-}
-
-// Момент на оси файла захвата (мкс от начала записи файла): как в
-// unimon, время метки — от НАЧАЛА файла (см. marks.h «Время метки — на
-// оси захвата, микросекунды от начала захвата»). Время события — по
-// часам ПК: события приёма (перезапуск, связь) в wall-времени, ось
-// файла — startWallMs + (pcUs - startMonoUs).
-qint64 AppState::umrecMarkAxisUs()
-{
-    if (!m_umrec.isActive())
-        return -1;
-    if (!m_monoUs.isValid())
-        m_monoUs.start();
-    return m_monoUs.nsecsElapsed() / 1000 - m_umrec.startMonoUs();
 }
 
 void AppState::umrecAddMark(const QString &text, const QString &signal)
 {
-    if (!m_umrecMarks)
-        return;                     // захват не пишется — метке некуда
-    UmrecMark mark;
-    mark.interval = false;
-    mark.startUs = qMax<qint64>(0, umrecMarkAxisUs());
-    mark.signal = signal;
-    mark.text = text;
-    mark.author = UmrecMarkAuthor::Host;   // метка host-программы
-    mark.visible = true;
-    m_umrecMarks->store.add(mark);
-    // Как ArchiveWriter unimon: метки пишутся в файл меток «сразу при
-    // добавлении» — сброс на диск, не в памяти до конца часа
-    QString err;
-    if (!m_umrecMarks->store.save(
-            UmrecMarkStore::markFileFor(m_umrecMarks->path), &err)) {
-        static qint64 s_lastErrMs = 0;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - s_lastErrMs > 60000) {
-            s_lastErrMs = now;
-            emit eventMessage(QStringLiteral(
-                "Метки захвата .umrec: не удалось записать файл меток"));
-        }
-    }
+    // Метка события приёма (перезапуск УТР, связь) в текущей части
+    // архива: unimon показывает её на шкале и в панели меток
+    m_recorder.addMark(text, signal);
 }
 
 void AppState::umrecSetNote(const QString &note)
 {
-    if (!m_umrecMarks || note.isEmpty())
-        return;
-    // Описание файла пишется один раз при открытии (как setArchiveNote
-    // library.md — «описание файла: стенд, версия прошивки»)
-    if (m_umrecMarks->noteWritten)
-        return;
-    m_umrecMarks->store.setNote(note);
-    m_umrecMarks->noteWritten = true;
-    m_umrecMarks->store.save(
-        UmrecMarkStore::markFileFor(m_umrecMarks->path));
+    if (!note.isEmpty())
+        m_recorder.setNote(note);
 }
 
 void AppState::applyLiveAsArchived(quint64 wallMs, bool quiet)

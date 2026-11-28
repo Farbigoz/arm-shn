@@ -104,6 +104,8 @@ struct UmrecDatagram {
     bool knownSchema = false; // источник "<schema>" — время не заполено
 };
 
+// Чтение файла захвата: UMREC1 и UMREC2 (сжатый, архив АРМ-ШН с v1.1.0) —
+// через библиотеку unimon (um::RecordReader)
 class UmrecReader {
 public:
     struct Info {
@@ -116,7 +118,7 @@ public:
 
     bool open(const QString &path, QString *error = nullptr);
     void close();
-    bool isOpen() const { return m_file != nullptr; }
+    bool isOpen() const { return m_impl != nullptr; }
     QString path() const { return m_path; }
     const Info &info() const { return m_info; }
 
@@ -131,8 +133,12 @@ public:
     // v1.0.4: сколько байт прочитано (для прогресса фонового скана)
     quint64 bytesRead() const;
 
+    UmrecReader(const UmrecReader &) = delete;
+    UmrecReader &operator=(const UmrecReader &) = delete;
+
 private:
-    QFile *m_file = nullptr;
+    struct Impl;                // um::RecordReader (UMREC1 и UMREC2)
+    Impl *m_impl = nullptr;
     QString m_path;
     Info m_info;
     bool m_damaged = false;

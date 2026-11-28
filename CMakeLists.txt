@@ -76,6 +76,8 @@ set(ARM_SHN_SOURCES
     src/UmrecMarks.cpp
     src/ArchiveWriter.h
     src/ArchiveWriter.cpp
+    src/ArchiveRecorder.h
+    src/ArchiveRecorder.cpp
     src/ArchiveReader.h
     src/ArchiveReader.cpp
     src/AppState.h
@@ -128,6 +130,7 @@ target_link_libraries(arm_shn PRIVATE
     Qt${QT_VERSION_MAJOR}::Widgets
     Qt${QT_VERSION_MAJOR}::Network
     mp709::mp709          # USB-реле MP709 (third_party/mp709, libusb)
+    unimon::io            # архив в формате unimon (UMREC2, папка частей)
 )
 
 
@@ -143,6 +146,13 @@ if (NOT DEFINED ARM_SHN_DEFAULT_CONFIG_DIR)
 endif()
 target_compile_definitions(arm_shn PRIVATE
     ARM_SHN_DEFAULT_CONFIG_DIR="${ARM_SHN_DEFAULT_CONFIG_DIR}")
+
+# Проверка чтения файлов архива (UMREC1/UMREC2) кодом воспроизведения АРМ-ШН:
+#   cmake --build build --target umrec_check && build/umrec_check <файл.umrec>
+add_executable(umrec_check EXCLUDE_FROM_ALL
+    tools/umrec_check/umrec_check.cpp src/Umrec.cpp)
+target_include_directories(umrec_check PRIVATE src)
+target_link_libraries(umrec_check PRIVATE Qt${QT_VERSION_MAJOR}::Core unimon::io)
 
 install(TARGETS arm_shn
     BUNDLE  DESTINATION .

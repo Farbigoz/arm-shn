@@ -192,6 +192,23 @@ AppConfig AppConfig::load(const QString &explicitPath)
                 "(3 месяца)");
     }
     cfg.alwaysRecord = ja.value(QStringLiteral("always_record")).toBool(true);
+    {
+        const double v = ja.value(QStringLiteral("max_gb")).toDouble(15.0);
+        const bool ok = v >= 0.5 && v <= 100000.0;
+        cfg.archiveMaxGb = ok ? v : 15.0;
+        if (!ok)
+            cfg.warnings << QStringLiteral(
+                "archive.max_gb вне диапазона 0.5..100000, используется 15");
+    }
+    {
+        const double v = ja.value(QStringLiteral("min_free_gb")).toDouble(2.0);
+        const bool ok = v >= 0.5 && v <= 10000.0;
+        cfg.archiveMinFreeGb = ok ? v : 2.0;
+        if (!ok)
+            cfg.warnings << QStringLiteral(
+                "archive.min_free_gb вне диапазона 0.5..10000, используется 2");
+    }
+    cfg.legacyUtrar = ja.value(QStringLiteral("legacy_utrar")).toBool(false);
 
     // --- USB-реле MP709 -------------------------------------------------------
     // Реле сигнализации ошибок: мигает при ошибках телеметрии

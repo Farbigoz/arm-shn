@@ -380,7 +380,8 @@ bool PlaybackDriver::isUmrecFile(const QString &path)
         return false;
     char magic[8];
     return f.read(magic, 8) == 8
-           && memcmp(magic, "UMREC1\r\n", 8) == 0;
+           && (memcmp(magic, "UMREC1\r\n", 8) == 0
+               || memcmp(magic, "UMREC2\r\n", 8) == 0);
 }
 
 // Открытие захвата .umrec (формат unimon): сырой поток датаграмм.

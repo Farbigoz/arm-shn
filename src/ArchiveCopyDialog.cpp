@@ -91,6 +91,34 @@ QList<CopyItem> collectFiles(const QString &root, const QDateTime &from,
         }
     }
 
+    // Архив unimon (v1.1.0): части корень/unimon/arm-shn_ГГГГ-ММ-ДД_чч-мм-сс.umrec
+    // (часовые, местное время начала в имени) + файлы меток и индексы.
+    // Часть берётся, если её час [начало, начало+1 ч) пересекает период
+    {
+        const QDir pd(QDir(root).filePath(QStringLiteral("unimon")));
+        const QFileInfoList parts = pd.entryInfoList(
+            QStringList(QStringLiteral("arm-shn_*.umrec")), QDir::Files, QDir::Name);
+        for (const QFileInfo &fi : parts) {
+            const QDateTime start = QDateTime::fromString(
+                fi.fileName().mid(8, 19), QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
+            if (!start.isValid())
+                continue;
+            if (!(start < to && start.addSecs(3600) > from))
+                continue;
+            for (const QString &suffix : { QString(), QStringLiteral(".marks.json"),
+                                           QStringLiteral(".umidx") }) {
+                const QFileInfo f(fi.absoluteFilePath() + suffix);
+                if (!f.exists())
+                    continue;
+                CopyItem it;
+                it.srcPath = f.absoluteFilePath();
+                it.relPath = QStringLiteral("archive/unimon/%1").arg(f.fileName());
+                it.size = f.size();
+                out.append(it);
+            }
+        }
+    }
+
     // Журнал событий: файлы «журнал-ГГГГ-ММ-ДД.log» в корень/journal,
     // дни внутри периода (±1 день: запись часа у границ относится
     // к соседнему файлу дня)

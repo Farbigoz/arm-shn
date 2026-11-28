@@ -5,6 +5,7 @@
 // архива — PlaybackDriver (PlaybackDriver.h, v1.0.4).
 
 #include "ArchiveReader.h"
+#include "ArchiveRecorder.h"
 #include "FiberDiag.h"
 #include "ArchiveWriter.h"
 #include "Umrec.h"
@@ -94,10 +95,18 @@ public:
     // --- архив ---------------------------------------------------------------
     void setArchiveRoot(const QString &root) { m_archiveRoot = root; }
     QString archiveRoot() const { return m_archiveRoot; }
+    // Параметры архива (секция "archive" конфига): кольцо по объёму и
+    // сроку, свободное место; legacyUtrar — дополнительно писать прежний
+    // архив .utrar (по умолчанию нет: всё восстанавливается из сырого потока)
+    void setArchiveOptions(qint64 maxBytes, int maxDays, qint64 minFreeBytes,
+                           bool legacyUtrar)
+    { m_archiveMaxBytes = maxBytes; m_archiveMaxDays = maxDays;
+      m_archiveMinFree = minFreeBytes; m_legacyUtrar = legacyUtrar; }
+    // Папка частей архива unimon (<корень>/unimon)
+    QString unimonArchiveFolder() const;
     void setRecording(bool on);
-    // Запись сырой udiag-датаграммы в захват .umrec (по сигналу
-    // UdpTelemetry::rawDatagram из MainWindow; состояние захвата — как
-    // у основного архива: пишет, когда включена запись)
+    // Запись сырой udiag-датаграммы в архив (формат unimon, UMREC2) —
+    // по сигналу UdpTelemetry::rawDatagram; пишет, когда включена запись
     void recordRawDatagram(const QByteArray &payload, quint32 srcIp,
                             quint16 srcPort, quint16 dstPort);
     // Воспроизведение .umrec: перенос накопленного живого зеркала
@@ -110,8 +119,8 @@ public:
     // файлов .umrec — как knownSchemas() unimon); вызывается парсером
     // при каждой собранной схеме
     void noteSchemaMessage(int source, const QByteArray &msg);
-    // Захват .umrec пишется тем же переключателем, что и основной архив
-    bool umrecActive() const { return m_umrec.isActive(); }
+    // Архив (unimon) пишется
+    bool umrecActive() const { return m_recorder.isActive(); }
     // Метки захвата .umrec (unimon v1.0.2, library.md «Метки в архиве»):
     // файл <архив>.umrec.marks.json рядом с файлом часа. АРМ-ШН как
     // host-программа ставит метки «host» на события приёма и пишет
@@ -125,11 +134,13 @@ public:
     };
     void umrecAddMark(const QString &text, const QString &signal = QString());
     void umrecSetNote(const QString &note);
-    // Для автотестов: доступ к хранилищу меток текущего файла часа.
-    const UmrecMarkStore *umrecMarksForTest() const
-    { return m_umrecMarks ? &m_umrecMarks->store : nullptr; }
-    bool isRecording() const { return m_writer.isActive(); }
-    QString currentArchiveFile() const { return m_writer.currentFilePath(); }
+    // Для автотестов (прежний механизм меток; метки теперь пишет
+    // um::ArchiveWriter в файл меток текущей части)
+    const UmrecMarkStore *umrecMarksForTest() const { return nullptr; }
+    bool isRecording() const { return m_recording; }
+    QString currentArchiveFile() const
+    { return m_recorder.isActive() ? m_recorder.currentPart()
+                                   : m_writer.currentFilePath(); }
     void recordNetEvent(quint8 event, quint16 param);
 
     // --- воспроизведение -----------------------------------------------------
@@ -172,11 +183,6 @@ private slots:
 
 private:
     void markLiveDirty(int module);
-    // Привязка хранилища меток к текущему файлу часа .umrec (ротация),
-    // закрытие контекста и момент на оси файла для меток
-    void umrecSyncMarksToFile();
-    void umrecCloseMarks();
-    qint64 umrecMarkAxisUs();
     SchemeConfig m_scheme;
     SchemeSettings m_settings;
     QMap<int, utr::UtrData> m_utrs;       // отображаемое состояние
@@ -204,13 +210,13 @@ private:
     QTimer m_liveFlush;
     QSet<int> m_liveDirty;
     QString m_archiveRoot;
-    ArchiveWriter m_writer;
-    // Захват сырого потока в .umrec (формат unimon, взаимно совместим)
-    UmrecWriter m_umrec;
-    // Метки захвата .umrec текущего файла часа (см. umrecAddMark):
-    // открывается/закрывается вместе с ним при часовой ротации ensureOpen
-    QScopedPointer<UmrecMarksCtx> m_umrecMarks;
-    QElapsedTimer m_monoUs;              // монотонные часы для меток .umrec
+    ArchiveWriter m_writer;              // прежний архив .utrar (legacyUtrar)
+    ArchiveRecorder m_recorder;          // архив unimon (UMREC2, папка частей)
+    bool   m_recording = false;
+    bool   m_legacyUtrar = false;
+    qint64 m_archiveMaxBytes = 15LL << 30;
+    int    m_archiveMaxDays = 0;
+    qint64 m_archiveMinFree = 2LL << 30;
     QHash<int, QByteArray> m_lastSchemaMsg; // последняя собранная схема источника
     PlaybackDriver m_playback;
     Stats m_stats;

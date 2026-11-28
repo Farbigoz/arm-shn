@@ -26,6 +26,7 @@
 #include "TelemetryTypes.h"
 #include "Udiag.h"
 
+#include <QHash>
 #include <QHostAddress>
 #include <QObject>
 #include <QUdpSocket>
@@ -129,6 +130,20 @@ private:
     quint16 m_port = 0;
     quint64 m_datagrams = 0;
     quint64 m_rawDatagrams = 0;
+    // Дубли HSR: каждый кадр приходит дважды (копии A и B с одним
+    // счётчиком туннеля). В архив (rawDatagram) идёт только первая
+    // копия; разбор видит обе (диагностика обрыва ВОЛС по копиям).
+    struct HsrSeen {
+        quint16 seq[64];
+        int count = 0;
+        int pos = 0;
+    };
+    QHash<quint32, HsrSeen> m_hsrSeen;     // адрес отправителя → окно счётчиков
+    bool hsrDuplicate(quint32 srcIp, quint16 seq);
+public:
+    quint64 hsrDuplicates() const { return m_hsrDuplicates; }
+private:
+    quint64 m_hsrDuplicates = 0;
     quint64 m_badLines  = 0;
     double  m_rateDg = 0, m_rateLines = 0;
     qint64  m_rateMarkMs = 0;

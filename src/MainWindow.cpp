@@ -915,6 +915,10 @@ void MainWindow::startRecordingIfConfigured()
 {
     if (!m_appCfg.alwaysRecord)
         return;
+    m_state->setArchiveOptions(qint64(m_appCfg.archiveMaxGb * double(1LL << 30)),
+                               m_appCfg.retentionDays,
+                               qint64(m_appCfg.archiveMinFreeGb * double(1LL << 30)),
+                               m_appCfg.legacyUtrar);
     m_state->setRecording(true);
     if (m_state->isRecording())
         appendLog(QStringLiteral("Запись архива выполняется постоянно, "

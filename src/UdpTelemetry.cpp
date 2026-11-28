@@ -214,13 +214,32 @@ bool UdpTelemetry::processRawFrame(const quint8 *frame, int size)
         return false;                     // не телеметрия (порт назначения)
     ++m_datagrams;
     ++m_rawDatagrams;
-    // Сырой дейтаграмм для записи захвата .umrec
-    emit rawDatagram(QByteArray(reinterpret_cast<const char *>(u.payload),
-                                u.payloadLen),
-                     u.srcIp, u.srcPort, u.dstPort);
+    // Сырой дейтаграмм для архива — одна копия кадра HSR из двух
+    if (!hsrDuplicate(u.srcIp, quint16(v.utrSeq)))
+        emit rawDatagram(QByteArray(reinterpret_cast<const char *>(u.payload),
+                                    u.payloadLen),
+                         u.srcIp, u.srcPort, u.dstPort);
+    else
+        ++m_hsrDuplicates;
     consumeDatagram(QByteArray(reinterpret_cast<const char *>(u.payload),
                                u.payloadLen), v.hsrLane);
     return true;
+}
+
+// Вторая копия кадра HSR (тот же отправитель и счётчик туннеля среди
+// последних 64 кадров этого отправителя). Копии приходят почти подряд,
+// окна в 64 кадра хватает с большим запасом.
+bool UdpTelemetry::hsrDuplicate(quint32 srcIp, quint16 seq)
+{
+    HsrSeen &w = m_hsrSeen[srcIp];
+    for (int i = 0; i < w.count; ++i)
+        if (w.seq[i] == seq)
+            return true;
+    w.seq[w.pos] = seq;
+    w.pos = (w.pos + 1) % 64;
+    if (w.count < 64)
+        ++w.count;
+    return false;
 }
 
 void UdpTelemetry::feedMessage(const QByteArray &payload)
