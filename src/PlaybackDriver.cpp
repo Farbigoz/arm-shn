@@ -387,7 +387,7 @@ bool PlaybackDriver::isUmrecFile(const QString &path)
 // Открытие захвата .umrec (формат unimon): сырой поток датаграмм.
 // Воспроизведение — прогон датаграмм через ТОТ ЖЕ разбор, что и живой
 // приём (UdpTelemetry::feedMessage), состояние переносится в отображение
-// с временем файла (applyLiveAsArchived). Захваты unimon открываются
+// с временем файла (applyPlaybackMirror). Захваты unimon открываются
 // в АРМ-ШН напрямую, файлы АРМ-ШН — в unimon (Recorder/RecordReader).
 //
 // v1.0.4 (замечание оператора: большие .umrec висят окно при открытии
@@ -662,7 +662,7 @@ bool PlaybackDriver::openUmrecSync(const QString &path, QString *err)
     // (файл прочитан одним проходом, m_umrecReader стоит в конце)
     if (!m_umrecScan.chunks.isEmpty() && m_udpParser)
         m_udpParser->feedMessage(m_umrecScan.chunks.first().second);
-    m_state->applyLiveAsArchived(m_virtualNow, false);
+    m_state->applyPlaybackMirror(m_virtualNow, false);
     m_state->rebaseAliveToDisplayed();
 
     logCaptureMarks(path);
@@ -748,12 +748,12 @@ void PlaybackDriver::seekTo(quint64 wallMs)
                 m_udpParser->feedMessage(m_umrecScan.chunks.at(i).second);
             m_umrecRunPos = i + 1;
         }
-        m_state->applyLiveAsArchived(wallMs, true);
+        m_state->applyPlaybackMirror(wallMs, true);
         m_virtualNow = wallMs;
         m_anchorVirtualMs = wallMs;
         m_anchorRealMs = QDateTime::currentMSecsSinceEpoch();
-        for (auto it = m_state->m_liveUtrs.begin();
-             it != m_state->m_liveUtrs.end(); ++it)
+        for (auto it = m_state->m_pbUtrs.begin();
+             it != m_state->m_pbUtrs.end(); ++it)
             emit m_state->utrChanged(it.key());
         if (wasPlaying) {
             m_playing = true;
@@ -785,8 +785,10 @@ void PlaybackDriver::seekTo(quint64 wallMs)
         m_timer.stop();
         const bool forward = wallMs >= m_virtualNow && m_umrecRunPos > 0;
         if (!forward) {
-            // назад (или первый прогон после скана): с начала очереди
+            // назад (или первый прогон после скана): с начала очереди,
+            // зеркало воспроизведения — с нуля
             m_umrecRunPos = 0;
+            m_state->resetPlaybackMirror();
             m_umrecScan.schemasApplied = false;
             m_umrecHasNext = false;
         }
@@ -845,7 +847,7 @@ void PlaybackDriver::applyUmrecChunk()
     int done = 0;
     // v1.0.5 (П2): виртуальные часы двигаются ВМЕСТЕ с прогоном —
     // по времени последней применённой датаграммы (не «сразу в цель»):
-    // applyLiveAsArchived ставит lastUpdateMs = wall, и если часы
+    // applyPlaybackMirror ставит lastUpdateMs = wall, и если часы
     // стоят на старой позиции, TTL-тик onTick между пакетами видит
     // lastUpdate - now > TTL (беззнаковый underflow) — модуль мигает
     // фиолетовым, а по завершении прогона журнал пишет «связь
@@ -868,7 +870,7 @@ void PlaybackDriver::applyUmrecChunk()
     // по мере прогона, без лавины utrChanged. Кламп времени — не в
     // будущее относительно часов (v1.0.5 (П2): lastUpdate из будущего
     // = тот же underflow TTL)
-    m_state->applyLiveAsArchived(m_virtualNow, true);
+    m_state->applyPlaybackMirror(m_virtualNow, true);
     if (m_umrecRunPos >= total
         || (m_umrecRunPos < total
             && m_umrecScan.chunks.at(m_umrecRunPos).first > m_umrecRunTarget)) {
@@ -904,11 +906,13 @@ void PlaybackDriver::finishUmrecRun()
     // применения последних датаграмм пакета) на перемотке НАЗАД
     // оставал кэш «живы по старой позиции» — первый тик после
     // seek видел «ожили» и писал «связь восстановлена (архив)»
-    m_state->applyLiveAsArchived(m_virtualNow, true);
+    m_state->applyPlaybackMirror(m_virtualNow, true);
+    // После перемотки назад: модули, которых в файле до цели не было
+    m_state->pruneDisplayToPlayback();
     m_state->rebaseAliveToDisplayed();
     // ОДНА пачка перерисовки по всем модулям зеркала
-    for (auto it = m_state->m_liveUtrs.begin();
-         it != m_state->m_liveUtrs.end(); ++it)
+    for (auto it = m_state->m_pbUtrs.begin();
+         it != m_state->m_pbUtrs.end(); ++it)
         emit m_state->utrChanged(it.key());
     emit busy(QString(), 1.0);
     if (m_opening) {
@@ -1050,9 +1054,9 @@ void PlaybackDriver::tick()
         // что у .utrar — applyArchived излучает на каждую запись);
         // при quiet точки .umrec вообще не попадали в графики
         if (touched) {
-            m_state->applyLiveAsArchived(m_virtualNow, false);
+            m_state->applyPlaybackMirror(m_virtualNow, false);
         } else {
-            m_state->applyLiveAsArchived(m_virtualNow, true);
+            m_state->applyPlaybackMirror(m_virtualNow, true);
         }
     } else {
         while (m_hasNext && m_next.hdr.wall <= m_virtualNow) {

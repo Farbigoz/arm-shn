@@ -58,6 +58,7 @@ set(ARM_SHN_TESTS
     umrec_marks_test:test_umrec_marks.cpp
     umrec_engine_test:test_umrec_engine.cpp
     round36_test:test_round36.cpp
+    safety_test:test_safety.cpp
     linear_layout_test:test_linear_layout.cpp
 )
 

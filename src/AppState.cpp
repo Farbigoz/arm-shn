@@ -11,6 +11,12 @@ AppState::AppState(QObject *parent)
     : QObject(parent)
     , m_playback(this)
 {
+    m_liveWall0 = quint64(QDateTime::currentMSecsSinceEpoch());
+    m_liveClock.start();
+    // Воспроизведение .umrec — свой парсер и своё зеркало (не живое)
+    connect(&m_pbParser, &UdpTelemetry::batchReady,
+            this, &AppState::applyPlaybackBatch);
+    m_playback.setUdpTelemetry(&m_pbParser);
     m_tick.setInterval(250);
     connect(&m_tick, &QTimer::timeout, this, &AppState::onTick);
     m_tick.start();
@@ -32,6 +38,8 @@ void AppState::setScheme(const SchemeConfig &cfg)
     m_alive.clear();
     m_liveUtrs.clear();
     m_liveAlive.clear();
+    m_pbUtrs.clear();
+    m_pbTouched.clear();
     emit schemeChanged();
 }
 
@@ -44,7 +52,7 @@ quint64 AppState::nowMs() const
 {
     if (m_playback.isOpen())
         return m_playback.position();
-    return QDateTime::currentMSecsSinceEpoch();
+    return liveNowMs();
 }
 
 int AppState::ttlForMode() const
@@ -92,7 +100,7 @@ fiber::Result AppState::fiberHealth() const
 fiber::Result AppState::liveFiberHealth() const
 {
     const QVector<int> ring = ringModules();
-    const quint64 now = QDateTime::currentMSecsSinceEpoch();
+    const quint64 now = liveNowMs();
     return m_liveFiberConfirm.apply(
         fiber::evaluate(ring, m_liveUtrs, now, m_settings.ttlMs,
                         m_settings.laneTtlMs,
@@ -101,13 +109,69 @@ fiber::Result AppState::liveFiberHealth() const
         now, kFiberConfirmMs);
 }
 
+// Слияние одной записи udiag в состояние УТР (живое и воспроизведения).
+// now = 0 — время не трогать (воспроизведение: время ставит перенос
+// в отображение по позиции архива)
+static void mergeUdiagLine(utr::UtrData &d, const TelemetryBatch::UdiagLine &l,
+                           quint64 now)
+{
+    // lane HSR-тега = порт УТР-ОТПРАВИТЕЛЯ, из которого ушла эта копия
+    // кадра (0 — A, 1 — B). Хранится как есть: обрыв кольца определяется
+    // по тому, какие копии доходят (FiberDiag.h). Без тега (UDP-приём,
+    // архив .umrec) — lane = -1, часы копий не заводятся
+    if (now != 0 && (l.hsrLane == 0 || l.hsrLane == 1))
+        d.laneAliveMs[l.hsrLane] = now;
+    // Контроль потерь: SEQ сообщений растёт на каждый пакет; внутри
+    // одной пачки записей SEQ общий — считаем потери по смене пакета.
+    const qint32 delta = qint32(quint16(l.msgSeq) - quint16(d.udiagLastSeq));
+    if (l.msgSeq > 0 && delta > 1 && delta < 1000)
+        d.seqLost += (delta - 1);
+    if (l.msgSeq > 0)
+        d.udiagLastSeq = l.msgSeq;
+    d.devTimeMs = l.devTimeMs;
+    if (l.chIdx >= 0 && l.chIdx < utr::ChCount) {
+        // Канальная запись udiag: SEQ и время сообщений переносятся в
+        // данные канала (в записи их нет — только в заголовке/метке)
+        utr::ChannelData c = l.data;
+        c.devTime = l.devTimeMs;
+        c.seq = l.msgSeq;
+        d.ch[l.chIdx] = c;
+    } else {
+        // Запись LOGIC
+        d.fsmId = l.fsmId; d.fsm = l.fsm; d.fsmLine = l.fsmLine;
+        if (l.hasResets) {
+            d.rstLocal = l.rstLocal;
+            d.rstRemote = l.rstRemote;
+            d.rstDone = l.rstDone;
+            d.wdState = l.wdState;
+            d.lockCnt = l.lockCnt;
+            d.hasResets = true;
+        }
+        d.hasLogic = true;
+    }
+    d.packets++;
+    if (now == 0)
+        return;
+    d.lastUpdateMs = qMax(d.lastUpdateMs, now);
+    // Скорость приёма на модуль: окно 5 с, обновление раз в окно
+    if (d.ppsMarkMs == 0) {
+        d.ppsMarkMs = qint64(now);
+        d.ppsMark = d.packets;
+    } else if (qint64(now) - d.ppsMarkMs >= 5000) {
+        d.ppsWindow = (d.packets - d.ppsMark) * 1000
+                      / quint64(qMax<qint64>(1, qint64(now) - d.ppsMarkMs));
+        d.ppsMarkMs = qint64(now);
+        d.ppsMark = d.packets;
+    }
+}
+
 void AppState::applyLiveBatch(const TelemetryBatch &batch)
 {
     // Живые данные накапливаются и записываются в архив ВСЕГДА —
     // в том числе во время воспроизведения архива (запись непрерывна,
     // пока приложение запущено). Отображение (m_utrs) во время
     // воспроизведения управляется архивом.
-    const quint64 now = QDateTime::currentMSecsSinceEpoch();
+    const quint64 now = liveNowMs();
     QSet<int> touched;
     const auto schemeHasModule = [this](int m) {
         for (const SchemeObject &o : m_scheme.objects)
@@ -115,9 +179,6 @@ void AppState::applyLiveBatch(const TelemetryBatch &batch)
                 if (u.module == m) return true;
         return false;
     };
-    // udiag v2 (v1.0.3+): записи данных по схеме. SEQ сообщения общий для
-    // схемы и данных (по разрыву видна потеря); на записи LOGIC — каждый
-    // пакет, на каналы — пакеты с изменениями, поэтому считаем по пакетам.
     for (const TelemetryBatch::UdiagLine &l : batch.lines) {
         utr::UtrData &d = m_liveUtrs[l.module];
         const bool fresh = (d.packets == 0);
@@ -138,32 +199,10 @@ void AppState::applyLiveBatch(const TelemetryBatch &batch)
                                         "АРМ показывает адрес = source+1")
                          : QString()));
         }
-        // Раунд 44 (П2): часы жизни порта ВОЛС — lane HSR-тега кадра.
-        // Раунд 46 (инверсия laneid): hsr.laneid 0 — кадр пришёл в
-        // порт ВОЛС 2 (LANE_B), laneid 1 — в порт ВОЛС 1 (LANE_A):
-        // индекс массива = 1 - laneid.
-        // Раунд 49 (П2): кадр с валидным lane — диагностика портов
-        // ВОЛС известна (raw-сокет, тег туннеля УТР); без lane
-        // (UDP-приём, .umrec-файлы) порты считаются живыми при живом
-        // УТР, а не мёртвыми
-        // lane HSR-тега = порт УТР-ОТПРАВИТЕЛЯ, из которого ушла эта
-        // копия кадра (0 — A, 1 — B). Хранится как есть: обрыв кольца
-        // определяется по тому, какие копии доходят (FiberDiag.h)
-        if (l.hsrLane == 0 || l.hsrLane == 1)
-            d.laneAliveMs[l.hsrLane] = now;
-        // Контроль потерь: SEQ сообщений растёт на каждый пакет; внутри
-        // одной пачки записей SEQ общий — считаем потери по смене пакета.
-        const qint32 delta = qint32(quint16(l.msgSeq) - quint16(d.udiagLastSeq));
-        if (l.msgSeq > 0 && delta > 1 && delta < 1000)
-            d.seqLost += (delta - 1);
-        if (l.msgSeq > 0)
-            d.udiagLastSeq = l.msgSeq;
         // Контроль перезапуска устройства: наработка (заголовок udiag
-        // time_us) скакнула НАЗАД на заметную величину — УТР перезапустился
-        // (счётчик с нуля). unimon фиксирует так же. Скачок должен быть
-        // больше секунды (дрожь порядка десятков мс между записями —
-        // норма) и на живом потоке (не в архиве).
-        if (d.devTimeMs != 0 && !m_playback.isOpen()) {
+        // time_us) скакнула НАЗАД больше чем на секунду (дрожь порядка
+        // десятков мс между записями — норма) — УТР перезапустился.
+        if (d.devTimeMs != 0) {
             const qint32 back = qint32(d.devTimeMs - l.devTimeMs);
             if (back > 1000) {
                 emit eventMessage(QStringLiteral(
@@ -173,56 +212,18 @@ void AppState::applyLiveBatch(const TelemetryBatch &batch)
                     .arg(utr::uptimeString(d.devTimeMs),
                          utr::uptimeString(l.devTimeMs))
                     .arg(double(back) / 1000.0, 0, 'f', 1));
-                // Метка host в захвате .umrec (library.md: host-программа
-                // может отметить место; у unimon это deviceRestarted)
                 umrecAddMark(QStringLiteral("перезапуск УТР %1")
                                  .arg(l.module),
                              QStringLiteral("УТР %1").arg(l.module));
             }
         }
-        d.devTimeMs = l.devTimeMs;
-        if (l.chIdx >= 0 && l.chIdx < utr::ChCount) {
-            // Канальная запись udiag: SEQ и время сообщений переносятся в
-            // данные канала (в записи их нет — только в заголовке/метке)
-            utr::ChannelData c = l.data;
-            c.devTime = l.devTimeMs;
-            c.seq = l.msgSeq;
-            d.ch[l.chIdx] = c;
-        } else {
-            // Запись LOGIC
-            d.fsmId = l.fsmId; d.fsm = l.fsm; d.fsmLine = l.fsmLine;
-            if (l.hasResets) {
-                d.rstLocal = l.rstLocal;
-                d.rstRemote = l.rstRemote;
-                d.rstDone = l.rstDone;
-                d.wdState = l.wdState;
-                d.lockCnt = l.lockCnt;
-                d.hasResets = true;
-            }
-            d.hasLogic = true;
-        }
-        d.packets++;
-        d.lastUpdateMs = qMax(d.lastUpdateMs, now);
-        // Скорость приёма на модуль: окно 5 с, обновление раз в окно
-        if (d.ppsMarkMs == 0) {
-            d.ppsMarkMs = qint64(now);
-            d.ppsMark = d.packets;
-        } else if (qint64(now) - d.ppsMarkMs >= 5000) {
-            d.ppsWindow = (d.packets - d.ppsMark) * 1000
-                          / quint64(qMax<qint64>(1, qint64(now) - d.ppsMarkMs));
-            d.ppsMarkMs = qint64(now);
-            d.ppsMark = d.packets;
-        }
+        mergeUdiagLine(d, l, now);
         touched.insert(l.module);
     }
     const bool playing = m_playback.isOpen();
     for (int m : touched) {
-        // Непрерывная запись живых данных в архив.
-        // Раунд 54 (П5): ИСКЛЮЧЕНИЕ — прогон датаграмм .umrec
-        // (open/seek): файл уже содержит эти данные, дублирование
-        // в .utar (сотни тысяч синхронных дисковых записей в
-        // GUI-потоке) замораживало окно на клике ползунка архива
-        if (m_writer.isActive() && !m_umrecRunSuppressWrite)
+        // Непрерывная запись живых данных в прежний архив .utrar
+        if (m_writer.isActive())
             m_writer.recordUtr(m_liveUtrs[m]);
         // Отображение — только в оперативном режиме. Сигнал отложен
         // (коалесценция): данные применяются сразу, а перерисовка схемы
@@ -231,6 +232,22 @@ void AppState::applyLiveBatch(const TelemetryBatch &batch)
             m_utrs[m] = m_liveUtrs[m];
             markLiveDirty(m);
         }
+    }
+}
+
+void AppState::applyPlaybackBatch(const TelemetryBatch &batch)
+{
+    // Воспроизведение .umrec: только зеркало воспроизведения — без
+    // журнала, меток, записи архива и без живых часов
+    for (const TelemetryBatch::UdiagLine &l : batch.lines) {
+        utr::UtrData &d = m_pbUtrs[l.module];
+        if (d.packets == 0) {
+            d.module = l.module;
+            if (!l.deviceName.isEmpty())
+                d.deviceName = l.deviceName;
+        }
+        mergeUdiagLine(d, l, 0);
+        m_pbTouched.insert(l.module);
     }
 }
 
@@ -292,7 +309,7 @@ void AppState::applyArchived(const utr::UtrData &d, quint64 wallMs)
 
 void AppState::onTick()
 {
-    const quint64 realNow = QDateTime::currentMSecsSinceEpoch();
+    const quint64 realNow = liveNowMs();
     bool statsDirty = false;
 
     // --- Живые данные: TTL по реальным часам; события — в основной журнал.
@@ -392,6 +409,8 @@ void AppState::endPlaybackRestore()
     // накопленным за время воспроизведения (запись не прерывалась).
     m_utrs = m_liveUtrs;
     m_alive = m_liveAlive;
+    m_pbUtrs.clear();
+    m_pbTouched.clear();
     m_liveDirty.clear();
     m_liveFlush.stop();
     for (auto it = m_utrs.begin(); it != m_utrs.end(); ++it)
@@ -412,6 +431,8 @@ void AppState::beginPlaybackReset()
     // без данных в этом файле сразу показывают «НЕТ ДАННЫХ» (magenta).
     m_utrs.clear();
     m_alive.clear();
+    m_pbUtrs.clear();
+    m_pbTouched.clear();
     m_liveDirty.clear();
     m_liveFlush.stop();
     emit displayReset();
@@ -531,33 +552,42 @@ void AppState::umrecSetNote(const QString &note)
         m_recorder.setNote(note);
 }
 
-void AppState::applyLiveAsArchived(quint64 wallMs, bool quiet)
+void AppState::applyPlaybackMirror(quint64 wallMs, bool quiet)
 {
-    // Воспроизведение .umrec: пакеты файла прогнали через разбор как
-    // живой приём (applyLiveBatch копит m_liveUtrs); здесь собранное
-    // состояние переносится в ОТОБРАЖЕНИЕ с архивным временем файла —
-    // тот же контракт, что у applyArchived (TTL по файловым часам,
-    // перерисовка через utrChanged).
-    // Раунд 49 (П1): quiet=true при перемотке (seek) — тысячи записей
-    // прогона × utrChanged × 4 подписчика (схема, графики, панели)
-    // замораживали окно на клике ползунка. Состояние применяется
-    // полностью, перерисовка — ОДНИМ сигналом после прогона
-    // (см. PlaybackDriver::seekTo).
-    if (quiet) {
-        m_playbackQuiet = true;      // подавить utrChanged в applyArchived
-        for (auto it = m_liveUtrs.begin(); it != m_liveUtrs.end(); ++it) {
-            utr::UtrData &dst = m_utrs[it.key()];
-            dst = it.value();
-            dst.lastUpdateMs = wallMs;
-        }
-        m_playbackQuiet = false;
-        return;
+    // Воспроизведение .umrec: пакеты файла разобраны в зеркало
+    // воспроизведения (applyPlaybackBatch); здесь оно переносится в
+    // ОТОБРАЖЕНИЕ с архивным временем — тот же контракт, что у
+    // applyArchived (TTL по файловым часам, перерисовка через utrChanged).
+    // Время получают только модули с датаграммами после прошлого переноса:
+    // модуль, замолчавший в записи, гаснет по TTL архива.
+    // Раунд 49 (П1): quiet=true при перемотке — состояние применяется
+    // полностью, перерисовка — ОДНИМ сигналом после прогона.
+    for (int m : qAsConst(m_pbTouched))
+        m_pbUtrs[m].lastUpdateMs = wallMs;
+    m_pbTouched.clear();
+    for (auto it = m_pbUtrs.begin(); it != m_pbUtrs.end(); ++it) {
+        m_utrs[it.key()] = it.value();
+        if (!quiet)
+            emit utrChanged(it.key());
     }
-    for (auto it = m_liveUtrs.begin(); it != m_liveUtrs.end(); ++it) {
-        utr::UtrData &dst = m_utrs[it.key()];
-        dst = it.value();
-        dst.lastUpdateMs = wallMs;
-        emit utrChanged(it.key());
+}
+
+void AppState::resetPlaybackMirror()
+{
+    m_pbUtrs.clear();
+    m_pbTouched.clear();
+}
+
+void AppState::pruneDisplayToPlayback()
+{
+    QList<int> gone;
+    for (auto it = m_utrs.begin(); it != m_utrs.end(); ++it)
+        if (!m_pbUtrs.contains(it.key()))
+            gone << it.key();
+    for (int m : gone) {
+        m_utrs.remove(m);
+        m_alive.remove(m);
+        emit utrChanged(m);
     }
 }
 

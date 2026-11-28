@@ -129,6 +129,8 @@ private:
     // Строка состояния перегона над схемой: «в норме» / обрывы ВОЛС и
     // УТР без данных — по ЖИВОМУ приёму (то же, что включает реле)
     void updateStatusBanner();
+    // Ошибки конфигурации для строки состояния: конфиг, файл схемы, arm_link
+    QStringList configErrors() const;
     void startRecordingIfConfigured();
     void cleanupArchiveNow();
     // Синхронизация кнопок тулбара с видимостью панелей
@@ -202,7 +204,8 @@ private:
     QTimer *m_clockTimer = nullptr;
     QLabel *m_statusBanner = nullptr;
     QTimer *m_bannerTimer = nullptr;
-    qint64  m_startMs = 0;
+    // Ошибка загрузки файла схемы (пусто — загружен или не загружался)
+    QString m_schemeLoadError;
     QTimer *m_cleanupTimer = nullptr;
     bool m_networkUp = false;
     // Очередной started (от play()) — продолжение уже идущего

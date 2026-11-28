@@ -132,7 +132,7 @@ int main(int argc, char **argv)
         UdpTelemetry udp;
         state.playback()->setUdpTelemetry(&udp);
         QObject::connect(&udp, &UdpTelemetry::batchReady,
-                         &state, &AppState::applyLiveBatch);
+                         &state, &AppState::applyPlaybackBatch);
 
         QTemporaryDir dir;
         quint32 hash = 0;

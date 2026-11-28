@@ -126,7 +126,7 @@ int main(int argc, char **argv)
     state.playback()->setUdpTelemetry(&udp);
     // Как в MainWindow: прогон датаграмм наполняет живое зеркало
     QObject::connect(&udp, &UdpTelemetry::batchReady,
-                     &state, &AppState::applyLiveBatch);
+                     &state, &AppState::applyPlaybackBatch);
 
     // --- A) Синтетический захват: writer -> воспроизведение --------------
     {

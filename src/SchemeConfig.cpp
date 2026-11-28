@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QSet>
+#include <QVector>
 
 namespace {
 SchemeObject makeStation(const QString &id, const QString &name, int module, bool arm)
@@ -185,11 +186,14 @@ bool SchemeConfig::parseJson(const QJsonObject &root, const QString &source,
     // 1 — в одну линию; 3 — в три ряда (порядок объектов сохраняется)
     s.rows = root.value(QStringLiteral("rows")).toInt(0);
     {
-        const QJsonArray al = root.value(QStringLiteral("arm_link")).toArray();
+        const QJsonValue av = root.value(QStringLiteral("arm_link"));
+        const QJsonArray al = av.toArray();
         if (al.size() == 2) {
             s.armLinkA = al.at(0).toInt(0);
             s.armLinkB = al.at(1).toInt(0);
         }
+        s.armLinkMalformed = !av.isUndefined()
+            && (al.size() != 2 || s.armLinkA <= 0 || s.armLinkB <= 0);
     }
     const QJsonArray jobjs = root.value(QStringLiteral("objects")).toArray();
     for (const QJsonValue &v : jobjs) {
@@ -253,4 +257,26 @@ bool SchemeConfig::parseJson(const QJsonObject &root, const QString &source,
     s.valid = true;
     *this = s;
     return true;
+}
+
+QString SchemeConfig::armLinkError() const
+{
+    if (armLinkMalformed)
+        return QStringLiteral("scheme.arm_link: ожидается пара адресов УТР "
+                              "[A, B], например [12, 1]");
+    if (armLinkA == 0 && armLinkB == 0)
+        return QString();   // не задан: линия АРМ — последний участок кольца
+    QVector<int> ring;
+    for (const SchemeObject &o : objects)
+        for (const UtrDesc &u : o.utrs)
+            ring << u.module;
+    const int n = ring.size();
+    for (int i = 0; i < n && n >= 2; ++i) {
+        const int a = ring[i], b = ring[(i + 1) % n];
+        if ((a == armLinkA && b == armLinkB) || (a == armLinkB && b == armLinkA))
+            return QString();
+    }
+    return QStringLiteral("scheme.arm_link [%1, %2]: УТР не соседние по кольцу "
+                          "ВОЛС или их нет в схеме — линия АРМ определена "
+                          "неверно").arg(armLinkA).arg(armLinkB);
 }

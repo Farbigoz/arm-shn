@@ -230,7 +230,9 @@ void DetailsPanel::refresh()
         // телеметрия от устройства»: при снятии питания/обрыве ВОЛС
         // счётчик замирает и растёт на глазах, до перехода УТР в magenta
         // по TTL остаётся видно, сколько секунд устройство молчит.
-        const qint64 ageMs = qint64(QDateTime::currentMSecsSinceEpoch())
+        // Часы — те же, что у отображения: живые (монотонные) или
+        // позиция архива при воспроизведении
+        const qint64 ageMs = qint64(m_state->nowMs())
                           - qint64(d.lastUpdateMs);
         const QString ageTxt = (d.lastUpdateMs != 0 && ageMs >= 0)
             ? QStringLiteral("%1 с назад")

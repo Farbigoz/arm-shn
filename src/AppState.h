@@ -59,10 +59,20 @@ public:
 
     // --- сетевые события (от UDP/Fsfb2 мониторов MainWindow) ----------------
     void applyLiveBatch(const TelemetryBatch &batch);
+    // Воспроизведение .umrec: датаграммы файла разбираются ОТДЕЛЬНЫМ
+    // парсером в ОТДЕЛЬНОЕ зеркало (m_pbUtrs). Живое состояние, реле и
+    // строка состояния архивных данных не видят
+    void applyPlaybackBatch(const TelemetryBatch &batch);
     void networkStateChanged(bool up);
 
     // --- текущее время приложения (TTL-часы) --------------------------------
+    // Отображаемое «сейчас»: позиция архива или живые часы
     quint64 nowMs() const;
+    // Живые часы контроля: монотонные (QElapsedTimer), привязаны к стенному
+    // времени запуска. Перевод системных часов (NTP, ручной) на сроки
+    // «УТР на связи» / «копия HSR жива» не влияет
+    quint64 liveNowMs() const
+    { return m_liveWall0 + quint64(m_liveClock.elapsed()); }
     bool isPlaybackMode() const { return m_playback.isOpen(); }
 
     // TTL для проверки «данные приходят»: в оперативном режиме — из настроек,
@@ -109,9 +119,18 @@ public:
     // по сигналу UdpTelemetry::rawDatagram; пишет, когда включена запись
     void recordRawDatagram(const QByteArray &payload, quint32 srcIp,
                             quint16 srcPort, quint16 dstPort);
-    // Воспроизведение .umrec: перенос накопленного живого зеркала
-    // в отображение с файловым временем (вызывает PlaybackDriver)
-    void applyLiveAsArchived(quint64 wallMs, bool quiet = false);
+    // Воспроизведение .umrec: перенос зеркала воспроизведения в
+    // отображение с файловым временем (вызывает PlaybackDriver). Модулям,
+    // получившим датаграммы с прошлого переноса, время = wallMs
+    void applyPlaybackMirror(quint64 wallMs, bool quiet = false);
+    // Перемотка .umrec назад: зеркало воспроизведения — с нуля
+    // (отображение остаётся до конца прогона)
+    void resetPlaybackMirror();
+    // Конец прогона: из отображения убрать модули, которых нет в зеркале
+    // воспроизведения (не было в файле до этой позиции)
+    void pruneDisplayToPlayback();
+    // Зеркало воспроизведения (для автотестов)
+    const QMap<int, utr::UtrData> &playbackUtrs() const { return m_pbUtrs; }
     // Раунд 49 (П1): подавление utrChanged на время перемотки (прогон
     // без перерисовки на каждую запись; пачка — после прогона)
     void setPlaybackQuiet(bool on) { m_playbackQuiet = on; }
@@ -196,17 +215,18 @@ private:
     QMap<int, utr::UtrData> m_utrs;       // отображаемое состояние
     QMap<int, bool> m_alive;
     bool m_playbackQuiet = false;  // Раунд 49 (П1): тихий прогон (seek)
-    // Раунд 54 (П5): подавление записи архива на время прогона
-    // .umrec (seek/open): датаграммы файла прогоняются через
-    // applyLiveBatch и НЕ должны дублироваться в .utar — синхронная
-    // дисковая запись 100+ тысяч записей замораживала окно на клике
-    // ползунка (замечание оператора; на .utrar прогона нет — там
-    // снимки, потому зависания не было заметно)
-    bool m_umrecRunSuppressWrite = false;
     // Живое состояние — накапливается всегда, даже во время
-    // воспроизведения архива: из него ведётся непрерывная запись
-    // и основной журнал событий.
+    // воспроизведения архива: из него ведётся непрерывная запись,
+    // основной журнал событий, реле и строка состояния. Архивные
+    // данные сюда НЕ попадают (см. m_pbUtrs)
     QMap<int, utr::UtrData> m_liveUtrs;
+    // Зеркало воспроизведения .umrec и его парсер (без сокетов)
+    QMap<int, utr::UtrData> m_pbUtrs;
+    QSet<int> m_pbTouched;         // получили датаграммы с прошлого переноса
+    UdpTelemetry m_pbParser;
+    // Монотонные живые часы (liveNowMs)
+    QElapsedTimer m_liveClock;
+    quint64 m_liveWall0 = 0;
     // Подтверждение обрыва ВОЛС по времени (FiberDiag.h): отображение и
     // живой контроль (реле) — раздельно
     static constexpr int kFiberConfirmMs = 1000;

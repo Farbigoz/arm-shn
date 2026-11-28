@@ -201,8 +201,8 @@ MainWindow::MainWindow(const QString &configPath, QWidget *parent)
     // Сырой поток для захвата .umrec (формат unimon, совместимые файлы)
     connect(m_udp, &UdpTelemetry::rawDatagram,
             m_state, &AppState::recordRawDatagram);
-    // .umrec-воспроизведение: прогон датаграмм через парсер телеметрии
-    m_state->playback()->setUdpTelemetry(m_udp);
+    // .umrec-воспроизведение: у AppState свой парсер и своё зеркало —
+    // живой парсер (m_udp) архивных датаграмм не видит
     // Схема источника собрана: пересобрать сообщение схемы и отдать
     // AppState — оно вписывается в начало файлов .umrec (knownSchemas)
     connect(m_udp, &UdpTelemetry::schemaArrived, this, [this](int source) {
@@ -248,6 +248,8 @@ MainWindow::MainWindow(const QString &configPath, QWidget *parent)
     // попали в файл дня)
     m_journal.setFolder(journalFolderDefault());
     appendLog(QStringLiteral("АРМ-ШН версия %1").arg(armShnVersionFull()));
+    for (const QString &e : m_appCfg.errors)
+        appendLog(QStringLiteral("ОШИБКА КОНФИГУРАЦИИ: ") + e);
     for (const QString &w : m_appCfg.warnings)
         appendLog(w);
     appendLog(m_appCfg.summary());
@@ -384,7 +386,6 @@ void MainWindow::buildUi()
         lay->addWidget(m_statusBanner);
         lay->addWidget(m_view, 1);
         setCentralWidget(central);
-        m_startMs = QDateTime::currentMSecsSinceEpoch();
         m_bannerTimer = new QTimer(this);
         m_bannerTimer->setInterval(500);
         connect(m_bannerTimer, &QTimer::timeout,
@@ -799,6 +800,8 @@ void MainWindow::loadConfigFromArg(const QString &path)
     m_configArgPath = path;
     const SchemeSettings prevSet = m_state->settings();
     m_appCfg = AppConfig::load(path);
+    for (const QString &e : m_appCfg.errors)
+        appendLog(QStringLiteral("ОШИБКА КОНФИГУРАЦИИ: ") + e);
     for (const QString &w : m_appCfg.warnings)
         appendLog(w);
     appendLog(m_appCfg.summary());
@@ -867,9 +870,13 @@ void MainWindow::loadScheme(const QString &path, bool remember)
             QMessageBox::warning(this, QStringLiteral("АРМ-ШН"), text);
         else
             appendLog(text);
+        m_schemeLoadError = QStringLiteral("схема %1 не загружена (%2) — "
+                                           "показана встроенная схема по "
+                                           "умолчанию").arg(path, err);
         m_state->setScheme(SchemeConfig::defaultScheme());
         return;
     }
+    m_schemeLoadError.clear();
     m_state->setScheme(cfg);
     applyConfigToSettings();
     if (remember)
@@ -1623,33 +1630,40 @@ void MainWindow::updateStatusBanner()
     const SchemeConfig &sc = m_state->scheme();
     QHash<int, QString> where;               // УТР → «УТР N (объект)»
     int total = 0, alive = 0;
-    const quint64 now = quint64(QDateTime::currentMSecsSinceEpoch());
+    const quint64 now = m_state->liveNowMs();
     const int ttl = m_state->settings().ttlMs;
-    QStringList errors;
-    const bool warmup = qint64(now) - m_startMs < qint64(ttl);
     for (const SchemeObject &o : sc.objects) {
         for (const UtrDesc &u : o.utrs) {
             ++total;
             where[u.module] = QStringLiteral("УТР %1 (%2)").arg(u.module).arg(o.name);
             const auto it = m_state->liveUtrs().constFind(u.module);
-            const bool ok = it != m_state->liveUtrs().constEnd()
-                            && utr::utrAlive(it.value(), now, ttl);
-            if (ok)
+            if (it != m_state->liveUtrs().constEnd()
+                && utr::utrAlive(it.value(), now, ttl))
                 ++alive;
-            else if (!warmup)
-                errors << QStringLiteral("%1: нет данных").arg(where[u.module]);
         }
     }
-    const fiber::Result fr = m_state->liveFiberHealth();
-    for (const fiber::Link &l : fr.links) {
+    // Ошибки — те же, что включают реле (последний такт контроля), плюс
+    // то, чего реле показать не может: ошибки конфигурации и отсутствие
+    // самого устройства
+    QStringList errors;
+    for (const QString &e : configErrors())
+        errors << QStringLiteral("ОШИБКА КОНФИГУРАЦИИ: ") + e.toHtmlEscaped();
+    if (m_relay->deviceMissing())
+        errors << QStringLiteral("Реле MP709 недоступно — сигнализация не работает");
+    if (m_relay->noScheme())
+        errors << QStringLiteral("Схема перегона не загружена — контроль невозможен");
+    for (const fiber::Link &l : m_relay->lastFiber().links) {
         if (l.state != fiber::LinkState::Broken)
             continue;
-        errors.prepend(l.armLink
+        errors << (l.armLink
             ? QStringLiteral("ОБРЫВ ВОЛС на линии АРМ: между %1 и %2")
                   .arg(where.value(l.moduleA), where.value(l.moduleB))
             : QStringLiteral("ОБРЫВ ВОЛС между %1 и %2")
                   .arg(where.value(l.moduleA), where.value(l.moduleB)));
     }
+    for (int m : m_relay->missingUtrs())
+        errors << QStringLiteral("%1: нет данных").arg(where.value(m));
+    const bool waiting = m_relay->inWarmup() && alive < total;
 
     QString text, bg, fg, border;
     const bool light = Theme::isLight();
@@ -1658,8 +1672,9 @@ void MainWindow::updateStatusBanner()
         bg = light ? QStringLiteral("#fdecea") : QStringLiteral("#4a1c1c");
         fg = light ? QStringLiteral("#b71c1c") : QStringLiteral("#ffb4ab");
         border = QStringLiteral("#d32f2f");
-    } else if (alive == 0) {
-        text = QStringLiteral("Ожидание данных от УТР…");
+    } else if (waiting || alive == 0) {
+        text = QStringLiteral("Ожидание данных от УТР… на связи %1 из %2")
+                   .arg(alive).arg(total);
         bg = light ? QStringLiteral("#eceff1") : QStringLiteral("#263238");
         fg = light ? QStringLiteral("#455a64") : QStringLiteral("#b0bec5");
         border = QStringLiteral("#90a4ae");
@@ -1681,4 +1696,15 @@ void MainWindow::updateStatusBanner()
         m_statusBanner->setStyleSheet(css);
     if (m_statusBanner->text() != text)
         m_statusBanner->setText(text);
+}
+
+QStringList MainWindow::configErrors() const
+{
+    QStringList out = m_appCfg.errors;
+    if (!m_schemeLoadError.isEmpty())
+        out << m_schemeLoadError;
+    const QString al = m_state->scheme().armLinkError();
+    if (!al.isEmpty())
+        out << al;
+    return out;
 }

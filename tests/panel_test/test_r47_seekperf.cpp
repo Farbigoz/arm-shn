@@ -19,7 +19,7 @@ int main(int argc, char **argv)
     UdpTelemetry udp;
     state.playback()->setUdpTelemetry(&udp);
     QObject::connect(&udp, &UdpTelemetry::batchReady,
-                     &state, &AppState::applyLiveBatch);
+                     &state, &AppState::applyPlaybackBatch);
     int switched = 0;
     QObject::connect(state.playback(), &PlaybackDriver::fileSwitched,
                      [&switched](const QString &) { ++switched; });

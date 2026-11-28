@@ -112,6 +112,9 @@ public:
     // адресов соседних УТР, например [11, 12]). 0/0 — по умолчанию:
     // замыкающая линия между последним и первым УТР схемы.
     int armLinkA = 0, armLinkB = 0;
+    bool armLinkMalformed = false;   // arm_link задан, но не пара адресов
+    // Пусто — arm_link не задан или задан верно (соседние УТР кольца)
+    QString armLinkError() const;
     bool valid = false;
 
     // Удаление комментариев и BOM (как в arm-shn.json) — файлы схемы

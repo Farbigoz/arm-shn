@@ -4,10 +4,11 @@
 // (third_party/mp709, VID 16c0:05DF).
 //
 // Ошибки (по ЖИВОМУ приёму — воспроизведение архива контроль не
-// останавливает):
-//   * УТР из схемы не даёт данных дольше TTL;
+// останавливает и в живое состояние не попадает; часы — монотонные):
+//   * схема перегона не загружена (контроль невозможен);
 //   * обрыв кольца ВОЛС — участок между УТР или линия подключения АРМ
-//     (FiberDiag.h).
+//     (FiberDiag.h);
+//   * УТР из схемы не даёт данных дольше TTL.
 //
 // Контроль идёт ВСЕГДА: смена набора ошибок пишется в журнал событий,
 // даже если реле выключено конфигурацией. Реле (relay.enable):
@@ -26,6 +27,9 @@
 // mp709), но короткие: запись одного HID feature report.
 
 #include <QObject>
+#include <QVector>
+
+#include "FiberDiag.h"
 #include <QString>
 #include <QStringList>
 
@@ -69,6 +73,16 @@ public:
     bool mockMode() const { return m_cfg.mock; }
     Config config() const { return m_cfg; }
     QStringList errors() const { return m_reasons; }
+    // Первые TTL мс после запуска: «нет данных» ещё не ошибка
+    bool inWarmup() const;
+    // Реле включено конфигурацией, но устройство не открыто (нет USB,
+    // нет прав) — сигнализация физически не работает
+    bool deviceMissing() const { return m_cfg.enabled && !relayOpen(); }
+    // Разбор последнего такта контроля (строка состояния показывает то
+    // же, что включает реле): схемы нет / УТР без данных / участки ВОЛС
+    bool noScheme() const { return m_noScheme; }
+    QVector<int> missingUtrs() const { return m_missing; }
+    fiber::Result lastFiber() const { return m_fiber; }
 
 signals:
     // Начало/конец тревоги (не каждый щелчок мигания)
@@ -81,7 +95,7 @@ private slots:
     void onBlinkTick();
 
 private:
-    QStringList collectErrors() const;
+    QStringList collectErrors();
     void openRelay();          // попытка открыть (не чаще retryOpenMs)
     void closeRelay();
     void applyOutput();        // записать m_out в устройство (если изменился)
@@ -102,6 +116,9 @@ private:
     qint64   m_startMs = 0;          // старт контроля: первые TTL мс
                                      // «нет данных» не считается ошибкой
     QStringList m_reasons;           // текущие ошибки (для журнала)
+    bool m_noScheme = false;
+    QVector<int> m_missing;
+    fiber::Result m_fiber;
     QTimer  *m_checkTimer = nullptr;
     QTimer  *m_blinkTimer = nullptr;
 };

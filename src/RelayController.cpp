@@ -25,7 +25,7 @@ public:
 RelayController::RelayController(AppState *state, QObject *parent)
     : QObject(parent)
     , m_state(state)
-    , m_startMs(QDateTime::currentMSecsSinceEpoch())
+    , m_startMs(qint64(state->liveNowMs()))
 {
     m_checkTimer = new QTimer(this);
     m_checkTimer->setInterval(m_cfg.checkMs);
@@ -110,31 +110,47 @@ void RelayController::onBlinkTick()
     applyOutput();
 }
 
-QStringList RelayController::collectErrors() const
+QStringList RelayController::collectErrors()
 {
     QStringList reasons;
+    m_missing.clear();
+    m_fiber = fiber::Result();
     const SchemeConfig &scheme = m_state->scheme();
-    if (!scheme.valid)
+    m_noScheme = !scheme.valid || scheme.objects.isEmpty();
+    if (m_noScheme) {
+        // Без схемы перегона контролировать нечего — это само ошибка
+        reasons << QStringLiteral("схема перегона не загружена — контроль "
+                                  "УТР и ВОЛС невозможен");
         return reasons;
-    // 1. УТР из схемы не даёт данных дольше TTL
-    const quint64 now = QDateTime::currentMSecsSinceEpoch();
+    }
+    // 1. Обрыв кольца ВОЛС (участки между УТР и подключение АРМ)
+    m_fiber = m_state->liveFiberHealth();
+    reasons << m_fiber.brokenReasons();
+    // 2. УТР из схемы не даёт данных дольше TTL (часы — монотонные)
+    const quint64 now = m_state->liveNowMs();
     const int ttl = m_state->settings().ttlMs;
     // Сразу после запуска данные ещё не успели прийти — не тревога
-    const bool warmup = qint64(now) - m_startMs < qint64(ttl);
+    const bool warmup = inWarmup();
     for (const SchemeObject &o : scheme.objects) {
         if (warmup)
             break;
         for (const UtrDesc &u : o.utrs) {
             const auto it = m_state->liveUtrs().constFind(u.module);
             if (it == m_state->liveUtrs().constEnd()
-                || !utr::utrAlive(it.value(), now, ttl))
+                || !utr::utrAlive(it.value(), now, ttl)) {
+                m_missing << u.module;
                 reasons << QStringLiteral("УТР %1 (%2, %3): нет данных")
                                .arg(u.module).arg(o.name, u.label);
+            }
         }
     }
-    // 2. Обрыв кольца ВОЛС (участки между УТР и подключение АРМ)
-    reasons << m_state->liveFiberHealth().brokenReasons();
     return reasons;
+}
+
+bool RelayController::inWarmup() const
+{
+    return qint64(m_state->liveNowMs()) - m_startMs
+           < qint64(m_state->settings().ttlMs);
 }
 
 void RelayController::onCheckTick()
@@ -170,7 +186,7 @@ void RelayController::openRelay()
 {
     if (m_relay || m_mockDevice)
         return;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = qint64(m_state->liveNowMs());
     if (m_lastOpenAttemptMs != 0 && now - m_lastOpenAttemptMs < m_cfg.retryOpenMs)
         return;   // перечисление USB — не чаще retryOpenMs
     m_lastOpenAttemptMs = now;

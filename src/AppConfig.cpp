@@ -88,17 +88,20 @@ AppConfig AppConfig::load(const QString &explicitPath)
         }
     }
     if (path.isEmpty() || !QFile::exists(path)) {
-        if (!explicitPath.isEmpty())
-            cfg.warnings << QStringLiteral(
-                "Конфигурационный файл не найден: %1 (используются "
-                "значения по умолчанию)").arg(explicitPath);
+        cfg.errors << (explicitPath.isEmpty()
+            ? QStringLiteral("Конфигурационный файл не найден (используются "
+                             "значения по умолчанию, реле выключено)")
+            : QStringLiteral("Конфигурационный файл не найден: %1 (используются "
+                             "значения по умолчанию, реле выключено)")
+                  .arg(explicitPath));
         return cfg;
     }
 
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) {
-        cfg.warnings << QStringLiteral(
-            "Не удалось открыть конфигурационный файл %1: %2")
+        cfg.errors << QStringLiteral(
+            "Не удалось открыть конфигурационный файл %1: %2 (используются "
+            "значения по умолчанию, реле выключено)")
             .arg(path, f.errorString());
         return cfg;
     }
@@ -115,9 +118,16 @@ AppConfig AppConfig::load(const QString &explicitPath)
     QJsonParseError perr;
     const QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
     if (doc.isNull()) {
-        cfg.warnings << QStringLiteral(
-            "Ошибка JSON в %1: %2 (используются значения по умолчанию)")
-            .arg(path, perr.errorString());
+        cfg.errors << QStringLiteral(
+            "Ошибка JSON в %1: %2 (позиция %3; используются значения по "
+            "умолчанию, реле выключено)")
+            .arg(path, perr.errorString()).arg(perr.offset);
+        return cfg;
+    }
+    if (!doc.isObject()) {
+        cfg.errors << QStringLiteral(
+            "Конфигурационный файл %1: корень JSON не объект {…} "
+            "(используются значения по умолчанию, реле выключено)").arg(path);
         return cfg;
     }
     const QJsonObject root = doc.object();
@@ -215,7 +225,14 @@ AppConfig AppConfig::load(const QString &explicitPath)
     // (УТР пропал / обрыв кольца ВОЛС). Секция опциональна —
     // по умолчанию контроль выключен (реле может не быть на стенде).
     const QJsonObject jr = root.value(QStringLiteral("relay")).toObject();
-    cfg.relay.enabled = jr.value(QStringLiteral("enable")).toBool(false);
+    {
+        const QJsonValue v = jr.value(QStringLiteral("enable"));
+        if (!v.isUndefined() && !v.isBool())
+            cfg.errors << QStringLiteral(
+                "relay.enable должно быть true или false (без кавычек) — "
+                "реле выключено");
+        cfg.relay.enabled = v.toBool(false);
+    }
     cfg.relay.id = quint32(jr.value(
         QStringLiteral("id")).toInt(0));
     if (cfg.relay.id > 0xFFFFFFF)
@@ -268,7 +285,7 @@ AppConfig AppConfig::load(const QString &explicitPath)
             cfg.hasEmbeddedScheme = true;
         } else {
             cfg.embeddedSchemeError = err;
-            cfg.warnings << QStringLiteral(
+            cfg.errors << QStringLiteral(
                 "scheme: ошибка встроенной схемы — %1 (схема не "
                 "применена, используется источник по умолчанию)").arg(err);
         }

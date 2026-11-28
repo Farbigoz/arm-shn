@@ -141,7 +141,7 @@ int main(int argc, char **argv)
     UdpTelemetry udp;
     state.playback()->setUdpTelemetry(&udp);
     QObject::connect(&udp, &UdpTelemetry::batchReady,
-                     &state, &AppState::applyLiveBatch);
+                     &state, &AppState::applyPlaybackBatch);
     SchemeView view;
     view.rebuild(state.scheme(), &state);
     // запись архива ВКЛЮЧЕНА (у оператора она включена постоянно)
