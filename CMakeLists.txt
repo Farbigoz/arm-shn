@@ -56,6 +56,8 @@ set(ARM_SHN_SOURCES
     src/TelemetryTypes.h
     src/RelayController.h
     src/RelayController.cpp
+    src/FiberDiag.h
+    src/FiberDiag.cpp
     src/RawEth.h
     src/SchemeConfig.h
     src/SchemeConfig.cpp

@@ -5,6 +5,7 @@
 // архива — PlaybackDriver (PlaybackDriver.h, v1.0.4).
 
 #include "ArchiveReader.h"
+#include "FiberDiag.h"
 #include "ArchiveWriter.h"
 #include "Umrec.h"
 #include "UmrecMarks.h"
@@ -49,10 +50,11 @@ public:
     utr::UtrData utr(int module) const { return m_utrs.value(module); }
     QList<int> modules() const { return m_utrs.keys(); }
     bool isAlive(const utr::UtrData &d) const;
-    // Раунд 44 (П2): жив ли порт ВОЛС (индекс 0 — порт ВОЛС 1,
-    // 1 — порт ВОЛС 2; laneid инвертирован при записи — Раунд 46):
-    // кадры в этот порт приходят позже TTL
-    bool isLaneAlive(const utr::UtrData &d, int lane) const;
+    // Диагностика обрыва кольца ВОЛС (FiberDiag.h): по отображаемому
+    // состоянию (мнемосхема, в т.ч. архив) и по живому приёму (реле)
+    QVector<int> ringModules() const;
+    fiber::Result fiberHealth() const;
+    fiber::Result liveFiberHealth() const;
 
     // --- сетевые события (от UDP/Fsfb2 мониторов MainWindow) ----------------
     void applyLiveBatch(const TelemetryBatch &batch);

@@ -896,6 +896,7 @@ void MainWindow::applyConfigToSettings()
         rc.checkMs     = m_appCfg.relay.checkMs;
         rc.retryOpenMs = m_appCfg.relay.retryMs;
         rc.mock        = m_appCfg.relay.mock;
+        rc.blinkMs     = m_appCfg.relay.blinkMs;
         m_relay->applyConfig(rc);
     }
     for (const AppConfig::UtrNet &u : m_appCfg.utrIps)

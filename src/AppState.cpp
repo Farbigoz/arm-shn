@@ -1,6 +1,7 @@
 #include "AppState.h"
 
 #include <QDateTime>
+#include <QVector>
 #include <QDir>
 #include <QSet>
 #include <QThread>
@@ -63,22 +64,26 @@ bool AppState::isAlive(const utr::UtrData &d) const
     return utr::utrAlive(d, nowMs(), ttlForMode());
 }
 
-bool AppState::isLaneAlive(const utr::UtrData &d, int lane) const
+QVector<int> AppState::ringModules() const
 {
-    // Раунд 49 (П2): мёртвым порт считается ТОЛЬКО когда lane-часы
-    // этого УТР ЗАВЕДЕНЫ и просрочены — то есть диагностика реально
-    // видела кадры этого lane и они прекратились. laneAliveMs=0
-    // («данных о порте нет вовсе»: UDP-приём без HSR-тега,
-    // воспроизведение .umrec — формат не хранит lane) — порт жив,
-    // если жив сам УТР. Прежний код считал все порты с нулевыми
-    // часами мёртвыми — линии ВОЛС вечно красные, хотя пакеты
-    // hsr.laneid приходят (замечание оператора)
-    // laneAliveMs[lane] == 0 — данных о порте НЕТ (не «мёртв»):
-    // UDP-приём без тега, .umrec-файлы. Порт жив вместе с УТР.
-    // Часы ЗАВЕДЕНЫ и просрочены — порт действительно мёртв
-    if (d.laneAliveMs[lane] == 0)
-        return utr::utrAlive(d, nowMs(), ttlForMode());
-    return utr::laneAlive(d, lane, nowMs(), ttlForMode());
+    // Порядок кольца ВОЛС — порядок УТР в схеме слева направо
+    QVector<int> ring;
+    for (const SchemeObject &o : m_scheme.objects)
+        for (const UtrDesc &u : o.utrs)
+            ring << u.module;
+    return ring;
+}
+
+fiber::Result AppState::fiberHealth() const
+{
+    return fiber::evaluate(ringModules(), m_utrs, nowMs(), ttlForMode());
+}
+
+fiber::Result AppState::liveFiberHealth() const
+{
+    return fiber::evaluate(ringModules(), m_liveUtrs,
+                           QDateTime::currentMSecsSinceEpoch(),
+                           m_settings.ttlMs);
 }
 
 void AppState::applyLiveBatch(const TelemetryBatch &batch)
@@ -126,16 +131,11 @@ void AppState::applyLiveBatch(const TelemetryBatch &batch)
         // ВОЛС известна (raw-сокет, тег туннеля УТР); без lane
         // (UDP-приём, .umrec-файлы) порты считаются живыми при живом
         // УТР, а не мёртвыми
-        if (l.hsrLane == 0 || l.hsrLane == 1) {
-            // Раунд 50 (П2): маппинг laneid → индекс порта НАСТРАИВА-
-            // ЕМЫЙ (display.laneid_inverted). Инверсия (по умолчанию,
-            // прошивка v1.0.3, Раунд 46): laneid 0 — кадр пришёл в
-            // порт ВОЛС 2 (LANE_B), laneid 1 — в порт ВОЛС 1 (LANE_A),
-            // индекс = 1 - laneid. Прямой маппинг: индекс = laneid
-            const int portIdx = m_settings.laneidInverted
-                                   ? 1 - l.hsrLane : l.hsrLane;
-            d.laneAliveMs[portIdx] = now;
-        }
+        // lane HSR-тега = порт УТР-ОТПРАВИТЕЛЯ, из которого ушла эта
+        // копия кадра (0 — A, 1 — B). Хранится как есть: обрыв кольца
+        // определяется по тому, какие копии доходят (FiberDiag.h)
+        if (l.hsrLane == 0 || l.hsrLane == 1)
+            d.laneAliveMs[l.hsrLane] = now;
         // Контроль потерь: SEQ сообщений растёт на каждый пакет; внутри
         // одной пачки записей SEQ общий — считаем потери по смене пакета.
         const qint32 delta = qint32(quint16(l.msgSeq) - quint16(d.udiagLastSeq));

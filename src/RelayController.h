@@ -1,26 +1,29 @@
 #pragma once
 
-// v1.0.6: управление USB-реле MP709 (third_party/mp709, VID 16c0:05DF).
-// Реле включается, когда есть ошибки телеметрии (УТР пропал из сети,
-// нет связи в порту ВОЛС), и выключается, когда ошибок нет.
+// Контроль ошибок телеметрии и USB-реле MP709 сигнализации
+// (third_party/mp709, VID 16c0:05DF).
 //
-// Слой над mp709::Relay (libusb, HID feature reports):
-//   * открытие устройства с ПОВТОРАМИ (реле могут подключать после
-//     старта АРМ; перечисление USB — дорогая операция, повтор не
-//     чаще retryOpenMs);
-//   * состояние реле кэшируется: в USB пишем ТОЛЬКО при изменении
-//     целевого уровня (антидребезг: флап диагностики не долбит в
-//     устройство);
-//   * любая ошибка USB — НЕ фатальна: журнал, повторное открытие на
-//     следующем такте контроля (реле выдернули/вставили);
-//   * тестовый режим (mockEnabled): без железа — состояние
-//     моделируется в памяти (автотесты, запуск без реле);
-//   * контроль НЕ останавливается воспроизведением архива: ошибки
-//     живого приёма мониторятся всегда.
+// Ошибки (по ЖИВОМУ приёму — воспроизведение архива контроль не
+// останавливает):
+//   * УТР из схемы не даёт данных дольше TTL;
+//   * обрыв кольца ВОЛС — участок между УТР или линия подключения АРМ
+//     (FiberDiag.h).
 //
-// Потоковая модель: один QTimer (такт контроля), всё в GUI-потоке.
-// Вызовы libusb блокирующие (таймаут 1 с внутри mp709), но такт
-// редкий (по умолчанию раз в 2 с) и пишет только при изменении.
+// Контроль идёт ВСЕГДА: смена набора ошибок пишется в журнал событий,
+// даже если реле выключено конфигурацией. Реле (relay.enable):
+//   * ошибки есть — реле МИГАЕТ: чередует рабочий уровень и покой с
+//     полупериодом blinkMs (blinkMs = 0 — держит рабочий уровень);
+//   * ошибок нет — реле в покое;
+//   * рабочий уровень: ВКЛ (invert=false) или ВЫКЛ (invert=true);
+//   * при выходе из программы и выключении контроля реле выключается.
+//
+// Устройство открывается лениво и повторно (реле можно подключить после
+// старта; перечисление USB — не чаще retryOpenMs). Любая ошибка USB не
+// фатальна: журнал, переоткрытие. В USB пишем только при смене уровня.
+// Мок-режим (mock) — без железа, уровень моделируется в памяти.
+//
+// Всё в GUI-потоке (QTimer). Вызовы libusb блокирующие (таймаут внутри
+// mp709), но короткие: запись одного HID feature report.
 
 #include <QObject>
 #include <QString>
@@ -29,64 +32,76 @@
 #include <memory>
 
 class AppState;
+class QTimer;
 
 class RelayController : public QObject {
     Q_OBJECT
 public:
     // Параметры из секции "relay" конфигурационного файла
     struct Config {
-        bool     enabled      = false;  // секция relay.enable
+        bool     enabled      = false;  // relay.enable
         quint32  deviceId     = 0;      // hardware id реле (0 — первое найденное)
-        bool     invert       = false;  // false: ошибки → реле ВКЛ;
-                                        // true:  ошибки → реле ВЫКЛ
+        bool     invert       = false;  // false: рабочий уровень = ВКЛ
         int      checkMs      = 2000;   // такт контроля ошибок, мс
         int      retryOpenMs  = 10000;  // повтор открытия устройства, мс
         bool     mock         = false;  // без железа (тесты/демо)
+        int      blinkMs      = 500;    // полупериод мигания при ошибке (0 — постоянно)
     };
 
     explicit RelayController(AppState *state, QObject *parent = nullptr);
     ~RelayController() override;
 
-    // Применить конфигурацию (вызывается при загрузке конфига).
-    // Идентично повторному вызову: контроллер перезапускается.
+    // Применить конфигурацию (при каждой загрузке конфига)
     void applyConfig(const Config &cfg);
 
-    // Задать целевое состояние реле по наличию ошибок:
-    // hasErrors=true → реле ВКЛ (при invert — ВЫКЛ). Запись в USB —
-    // только если цель изменилась. Возвращает фактическую цель.
-    // Публично для теста; рабочий вызов — из такта контроля.
+    // Задать наличие ошибок (рабочий вызов — из такта контроля;
+    // публично для тестов)
     void setTarget(bool hasErrors);
 
     // Состояние (для журнала/тестов)
-    bool targetOn() const { return m_targetOn; }        // целевое состояние
-    // устройство открыто (реальное ИЛИ мок)
+    bool alarm() const { return m_alarm; }               // ошибки есть
+    // рабочий уровень реле при тревоге с учётом invert (для тестов:
+    // true — «ошибки и реле не инвертировано» или «ошибок нет и
+    // инвертировано»)
+    bool targetOn() const { return m_cfg.invert ? !m_alarm : m_alarm; }
+    bool outputOn() const { return m_out; }              // уровень сейчас (с миганием)
     bool relayOpen() const { return m_relay != nullptr || m_mockDevice; }
     bool mockMode() const { return m_cfg.mock; }
     Config config() const { return m_cfg; }
+    QStringList errors() const { return m_reasons; }
 
 signals:
-    // Изменение состояния реле (после успешной записи в USB или в моке)
-    void stateChanged(bool on, const QString &reason);
-    // Диагностика (ошибки открытия/записи — в журнал)
+    // Начало/конец тревоги (не каждый щелчок мигания)
+    void stateChanged(bool alarm, const QString &reason);
+    // Диагностика (журнал событий)
     void diagMessage(const QString &msg);
 
 private slots:
     void onCheckTick();
+    void onBlinkTick();
 
 private:
-    void openRelay();        // попытка открыть (с учётом retryOpenMs)
+    QStringList collectErrors() const;
+    void openRelay();          // попытка открыть (не чаще retryOpenMs)
     void closeRelay();
-    void pushState();        // записать целевое состояние в устройство
+    void applyOutput();        // записать m_out в устройство (если изменился)
+    bool restLevel() const { return false ^ m_cfg.invert; }
+    bool activeLevel() const { return !restLevel(); }
 
     AppState *m_state = nullptr;
     Config    m_cfg;
     class Mp709RelayHolder;                     // pimpl над mp709::Relay
     std::unique_ptr<Mp709RelayHolder> m_relay;  // открытое устройство
-    bool     m_mockDevice = false;              // мок-«устройство» (без USB)
-    bool     m_targetOn   = false;   // текущая целевая уровень реле
-    bool     m_hasTarget  = false;   // setTarget уже вызывался
-    bool     m_pushedOn   = false;   // что реально записано в USB
-    bool     m_lastReasonsShared = false;  // список причин уже в журнале
+    bool     m_mockDevice = false;
+    bool     m_alarm = false;        // ошибки есть
+    bool     m_out = false;          // требуемый уровень реле сейчас
+    bool     m_pushedValid = false;  // m_pushed соответствует устройству
+    bool     m_pushed = false;       // что записано в устройство
+    bool     m_openFailLogged = false;
     qint64   m_lastOpenAttemptMs = 0;
-    class QTimer *m_timer = nullptr;
+    qint64   m_startMs = 0;          // старт контроля: первые TTL мс
+                                     // «нет данных» не считается ошибкой
+    QStringList m_reasons;           // текущие ошибки (для журнала)
+    QTimer  *m_checkTimer = nullptr;
+    QTimer  *m_blinkTimer = nullptr;
 };

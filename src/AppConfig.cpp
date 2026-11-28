@@ -185,8 +185,8 @@ AppConfig AppConfig::load(const QString &explicitPath)
     cfg.alwaysRecord = ja.value(QStringLiteral("always_record")).toBool(true);
 
     // --- USB-реле MP709 -------------------------------------------------------
-    // Реле сигнализации ошибок: включено при ошибках телеметрии
-    // (УТР пропал / нет связи в порте ВОЛС). Секция опциональна —
+    // Реле сигнализации ошибок: мигает при ошибках телеметрии
+    // (УТР пропал / обрыв кольца ВОЛС). Секция опциональна —
     // по умолчанию контроль выключен (реле может не быть на стенде).
     const QJsonObject jr = root.value(QStringLiteral("relay")).toObject();
     cfg.relay.enabled = jr.value(QStringLiteral("enable")).toBool(false);
@@ -212,6 +212,15 @@ AppConfig AppConfig::load(const QString &explicitPath)
                 "используется 10000");
     }
     cfg.relay.mock = jr.value(QStringLiteral("mock")).toBool(false);
+    {
+        const int v = jr.value(QStringLiteral("blink_ms")).toInt(500);
+        const bool ok = (v == 0) || (v >= 200 && v <= 10000);
+        cfg.relay.blinkMs = ok ? v : 500;
+        if (!ok)
+            cfg.warnings << QStringLiteral(
+                "relay.blink_ms вне диапазона 0 или 200..10000, "
+                "используется 500");
+    }
 
     // --- журнал событий (файлы «один день — один файл») --------------------
     const QJsonObject jlog = root.value(QStringLiteral("journal")).toObject();

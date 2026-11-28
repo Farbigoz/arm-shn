@@ -340,6 +340,8 @@ add_executable(mp709_relay_test
     ${ARM_SHN_SRC_DIR}/Udiag.cpp
     ${ARM_SHN_SRC_DIR}/RelayController.h
     ${ARM_SHN_SRC_DIR}/RelayController.cpp
+    ${ARM_SHN_SRC_DIR}/FiberDiag.h
+    ${ARM_SHN_SRC_DIR}/FiberDiag.cpp
     ${ARM_SHN_SRC_DIR}/Theme.h
 )
 target_include_directories(mp709_relay_test PRIVATE ${ARM_SHN_SRC_DIR})

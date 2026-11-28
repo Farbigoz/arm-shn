@@ -1336,8 +1336,6 @@ void SchemeView::onUtrChanged(int module)
             const utr::UtrData d = m_state->utr(module);
             mini->setState(m_state->isAlive(d),
                           m_state->settings().utrIps.value(module));
-            mini->setPortAlive(m_state->isLaneAlive(d, 0),
-                               m_state->isLaneAlive(d, 1));
         }
         updateRelayLamps();
         updateFiberHealth();
@@ -1361,8 +1359,6 @@ void SchemeView::onUtrChanged(int module)
     // реле — порты карточки и цвет линий ВОЛС обновлялись лишь при
     // пересборке (переключение вида «лечило» картинку). Теперь и
     // здесь: порты карточки + диагностика линий
-    item->setPortAlive(m_state->isLaneAlive(d, 0),
-                       m_state->isLaneAlive(d, 1));
     updateRelayLamps();
     updateFiberHealth();
 }
@@ -1381,100 +1377,54 @@ void SchemeView::refreshAll()
         const utr::UtrData d = m_state->utr(it.key());
         it.value()->setUtrData(d, m_state->isAlive(d), m_state->settings());
         // Раунд 44 (П2): диагностика портов ВОЛС по HSR lane
-        it.value()->setPortAlive(m_state->isLaneAlive(d, 0),
-                                 m_state->isLaneAlive(d, 1));
     }
     // Вид «Схема с подключениями»: мини-УТР получают состояние сети
     for (auto it = m_miniItems.begin(); it != m_miniItems.end(); ++it) {
         const utr::UtrData d = m_state->utr(it.key());
         it.value()->setState(m_state->isAlive(d),
                              m_state->settings().utrIps.value(it.key()));
-        it.value()->setPortAlive(m_state->isLaneAlive(d, 0),
-                                 m_state->isLaneAlive(d, 1));
     }
     updateRelayLamps();
     updateFiberHealth();
 }
 
-// Раунд 44 (П2): перекраска линий ВОЛС по диагностике портов
-// (HSR lane TTL). Раунд 48 (П3): линия «a (ВОЛС 2) → b (ВОЛС 1)»
-// рисуется КРАСНОЙ только если ОБА порта линии мёртвы (волокно
-// оборвано); при одном мёртвом порте линия жёлтая. УТР без данных
-// вовсе (карточка «НЕТ ДАННЫХ») линий не красит: это общий сбой
-// УТР, а не обрыв волокна. v1.0.4: мёртвый порт на карточке УТР —
-// MAGENTA (как модуль «НЕТ ДАННЫХ»; замечание оператора: порт без
-// данных должен рисоваться цветом модуля, красный — только линия
-// обрыва волокна между двумя мёртвыми портами).
+// Линии ВОЛС и порты карточек УТР по диагностике обрыва кольца
+// (FiberDiag.h): красная линия — участок, на котором оборвано кольцо
+// (у соседних УТР разный набор доходящих до АРМ копий кадров HSR);
+// замыкающая линия станция — станция — подключение АРМ. Порт карточки,
+// смотрящий на оборванный участок, — цветом «нет данных». УТР без
+// данных линии не красит (виден сам модуль), без сведений о lane
+// (UDP, архив) — линии в норме.
 void SchemeView::updateFiberHealth()
 {
-    if (!m_state || m_fiberLinks.isEmpty()) return;
-    const int ttl = m_state->ttlForMode();
-    const quint64 now = m_state->nowMs();
+    if (!m_state) return;
+    const fiber::Result fr = m_state->fiberHealth();
+
+    // Порты карточек: оборван участок со стороны порта — порт «мёртв»
+    for (auto it = m_items.begin(); it != m_items.end(); ++it)
+        it.value()->setPortAlive(!fr.portBroken(it.key(), 0),
+                                 !fr.portBroken(it.key(), 1));
+    for (auto it = m_miniItems.begin(); it != m_miniItems.end(); ++it)
+        it.value()->setPortAlive(!fr.portBroken(it.key(), 0),
+                                 !fr.portBroken(it.key(), 1));
+
     for (const FiberLink &l : m_fiberLinks) {
         if (!l.item) continue;
-        const utr::UtrData da = m_state->utr(l.moduleA);
-        const utr::UtrData db = m_state->utr(l.moduleB);
-        // индексы — ПОРТЫ (Раунд 46): [0] = ВОЛС 1, [1] = ВОЛС 2;
-        // линия соединяет порт 2 (выход a) с портом 1 (вход b).
-        // Раунд 49 (П2): порты — через AppState::isLaneAlive: при
-        // неизвестной lane-диагностике (UDP-приём, .umrec) порт
-        // жив вместе с УТР, а не мёртв (прежде линии ВОЛС были
-        // вечно красными при живых hsr.laneid — замечание оператора)
-        const bool aAlive = utr::utrAlive(da, now, ttl);
-        const bool bAlive = utr::utrAlive(db, now, ttl);
-        const bool portA = m_state->isLaneAlive(da, 1);
-        const bool portB = m_state->isLaneAlive(db, 0);
-        const bool deadA = aAlive && !portA;
-        const bool deadB = bAlive && !portB;
-        // Раунд 48 (П3): линия красная ТОЛЬКО когда ОБА порта этой
-        // линии мёртвые (deadA && deadB) — волокно действительно
-        // оборвано. При одном мёртвом порте линия остаётся жёлтой:
-        // сбой на одном конце — не обрыв волокна, красным рисуется
-        // только порт на карточке УТР (замечание оператора).
-        // норма — цвет/подсказка, ЗАПИСАННЫЕ при построении сцены
-        // (Раунд 45: прежний «базовый = текущий цвет пера» заливал
-        // красный навсегда — после обрыва восстановление линии не
-        // отрисовывалось до пересборки сцены)
-        const QColor base = l.baseColor;
-        const bool alarm = deadA && deadB;
-        const QColor want = alarm ? Theme::Err : base;
+        const fiber::Link *fl = fr.find(l.moduleA, l.moduleB);
+        const bool alarm = fl && fl->state == fiber::LinkState::Broken;
+        // норма — цвет/подсказка, записанные при построении сцены
+        const QColor want = alarm ? Theme::Err : l.baseColor;
         if (l.item->pen().color() != want) {
-            // стиль линии (solid/dash) сохраняется, меняется цвет
-            QPen pen = l.item->pen();
+            QPen pen = l.item->pen();   // стиль (solid/dash) сохраняется
             pen.setColor(want);
             l.item->setPen(pen);
         }
-        // подсказка: в норме — ИСХОДНАЯ (ставится, не прирастает —
-        // прежнее += раздувало её при каждом тике диагностики);
-        // при обрыве — исходная + причина (одним куском)
-        if (alarm) {
-            // оба порта мертвы — обрыв волокна, причина в подсказке
-            const QString why = QStringLiteral(
-                "обрыв ВОЛС: порт 2 УТР %1 и порт 1 УТР %2 "
-                "не принимают данные")
-                    .arg(l.moduleA).arg(l.moduleB);
-            l.item->setToolTip(l.baseTip
-                               + QStringLiteral("<br><span "
-                                                "style='color:#ef5350'>")
-                               + why + QStringLiteral("</span>"));
-        } else if (deadA || deadB) {
-            // Раунд 48 (П3): один мёртвый порт — НЕ обрыв волокна:
-            // линия жёлтая, в подсказке предупреждение о порте
-            // (magenta остаётся только на квадрате порта карточки)
-            const QString why = deadA
-                ? QStringLiteral("порт ВОЛС 2 УТР %1 не принимает данные "
-                                 "(порт помечен magenta на карточке)")
-                           .arg(l.moduleA)
-                : QStringLiteral("порт ВОЛС 1 УТР %1 не принимает данные "
-                                 "(порт помечен magenta на карточке)")
-                           .arg(l.moduleB);
-            l.item->setToolTip(l.baseTip
-                               + QStringLiteral("<br><span "
-                                                "style='color:#ef5350'>")
-                               + why + QStringLiteral("</span>"));
-        } else {
-            l.item->setToolTip(l.baseTip);
-        }
+        const QString tip = alarm
+            ? l.baseTip + QStringLiteral("<br><span style='color:#ef5350'>")
+                  + fl->reason.toHtmlEscaped() + QStringLiteral("</span>")
+            : l.baseTip;
+        if (l.item->toolTip() != tip)
+            l.item->setToolTip(tip);
     }
 }
 
