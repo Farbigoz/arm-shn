@@ -177,6 +177,9 @@ int main(int argc, char *argv[])
     QCommandLineOption renderMiniOpt(QStringLiteral("render-mini"),
         QStringLiteral("снимок упрощенной мнемосхемы (с --render)"));
     parser.addOption(renderMiniOpt);
+    QCommandLineOption renderFullOpt(QStringLiteral("render-full"),
+        QStringLiteral("снимок полной мнемосхемы (с --render), независимо от выбранного вида"));
+    parser.addOption(renderFullOpt);
     QCommandLineOption renderCompactOpt(QStringLiteral("render-compact"),
         QStringLiteral("упрощенная мнемосхема со скрытыми подключениями"));
     parser.addOption(renderCompactOpt);
@@ -256,6 +259,8 @@ int main(int argc, char *argv[])
         }
         if (parser.isSet(renderMiniOpt))
             w.setViewKindForRender(SchemeView::ViewKind::Connections);
+        if (parser.isSet(renderFullOpt))
+            w.setViewKindForRender(SchemeView::ViewKind::Mnemo);
         if (parser.isSet(renderCompactOpt))
             w.setCompactForRender(true);
         if (parser.isSet(renderRowsOpt))

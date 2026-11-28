@@ -324,19 +324,19 @@ void UtrItem::paintHeader(QPainter *p)
 
     p->setFont(Theme::fontBig());
     p->setPen(m_alive ? Theme::Text : QColor(Qt::white));
-    p->drawText(QRectF(10, 2, W - 104, 38), Qt::AlignVCenter | Qt::AlignLeft,
+    p->drawText(QRectF(10, 2, W - 118, 38), Qt::AlignVCenter | Qt::AlignLeft,
                 m_label);
 
-    // Адрес и IP УТР (столбиком в правом верхнем углу)
-    p->setFont(Theme::fontTiny());
-    p->setPen(m_alive ? Theme::TextDim : QColor(Qt::white));
-    p->drawText(QRectF(W - 92, 3, 68, 16),
-                Qt::AlignVCenter | Qt::AlignRight,
-                QStringLiteral("адр %1").arg(m_module));
-    p->setPen(m_alive ? Theme::Info : QColor(Qt::white));
-    p->drawText(QRectF(W - 92, 19, 68, 16),
-                Qt::AlignVCenter | Qt::AlignRight,
-                utrIp());
+    // IP УТР — справа в шапке, крупнее (адрес = последний октет IP —
+    // отдельной строкой «адр N» не дублируется, он есть в подсказке)
+    {
+        QFont ipf = Theme::fontSmall();
+        ipf.setPixelSize(13);
+        p->setFont(ipf);
+        p->setPen(m_alive ? Theme::Info.darker(115) : QColor(Qt::white));
+        p->drawText(QRectF(W - 112, 2, 90, 38),
+                    Qt::AlignVCenter | Qt::AlignRight, utrIp());
+    }
 
     p->setPen(Qt::NoPen);
     p->setBrush(m_alive ? Theme::Ok : Theme::Magenta);
@@ -354,12 +354,14 @@ void UtrItem::paintPower(QPainter *p)
     const QRectF cell(8, 42, 30, 22);
     drawBattery(p, cell, m_alive ? Theme::Ok : Theme::Muted,
                 m_alive ? 1 : 0);
-    p->setFont(Theme::fontSmall());
+    QFont pf = Theme::fontSmall();
+    pf.setPixelSize(14);
+    p->setFont(pf);
     p->setPen(m_alive ? Theme::Text : Theme::Muted);
     p->drawText(QRectF(42, 40, 90, 24), Qt::AlignVCenter | Qt::AlignLeft,
                 QStringLiteral("ПИТ ±24 В"));
     p->setPen(Theme::TextDim);
-    p->drawText(QRectF(W - 92, 40, 86, 24),
+    p->drawText(QRectF(W - 96, 40, 90, 24),
                 Qt::AlignVCenter | Qt::AlignRight,
                 m_alive ? utr::uptimeString(m_data.maxDevTime())
                         : QStringLiteral("—:—"));
@@ -376,11 +378,21 @@ void UtrItem::paintChannel(QPainter *p, int idx, const QRectF &rc)
     p->drawRoundedRect(rc, 3, 3);
 
     QFont nf = Theme::fontSmall();
+    nf.setPixelSize(15);
     nf.setBold(true);
     p->setFont(nf);
     p->setPen(dim ? Theme::Muted : Theme::Text);
-    p->drawText(QPointF(rc.left() + 8, rc.top() + 15),
+    p->drawText(QPointF(rc.left() + 8, rc.top() + 17),
                 m_settings.channelName(idx));
+    // Единица тока — в строке названия (в плашке тока — только число)
+    if ((idx == utr::ChKOk || idx == utr::ChNOn) && m_settings.channelActive(idx)) {
+        QFont uf = Theme::fontSmall();
+        p->setFont(uf);
+        p->setPen(Theme::TextDim);
+        p->drawText(QRectF(rc.left() + 8, rc.top() + 3, rc.width() - 22, 16),
+                    Qt::AlignVCenter | Qt::AlignRight, QStringLiteral("ток, мА"));
+        p->setFont(nf);
+    }
 
     // Неактивная цепь — пометка в строке канала
     if (inactive) {
@@ -404,7 +416,7 @@ void UtrItem::paintChannel(QPainter *p, int idx, const QRectF &rc)
     const bool metered = (idx == utr::ChKOk || idx == utr::ChNOn);
     const bool ballast = (idx == utr::ChKOk);
 
-    const double y = rc.top() + 20, h = 42;
+    const double y = rc.top() + 22, h = 44;
     const double gap = 5;
     double x = rc.left() + 8;
     const double wU = 34, wD = 32, wI = 50, wS = 24, wB = 24;
@@ -449,15 +461,16 @@ void UtrItem::paintChannel(QPainter *p, int idx, const QRectF &rc)
         p->drawRoundedRect(cI, 3, 3);
         if (cp.hasCurrent) {
             QFont cf = Theme::fontSmall();
+            cf.setPixelSize(17);
             cf.setBold(true);
+            const QString v = QString::number(cp.ma, 'f', 1);
+            // длинное значение («-142.0») — уменьшить, чтобы влезло в плашку
+            while (cf.pixelSize() > 11
+                   && QFontMetrics(cf).horizontalAdvance(v) > cI.width() - 4)
+                cf.setPixelSize(cf.pixelSize() - 1);
             p->setFont(cf);
             p->setPen(Theme::TextDark);
-            p->drawText(QRectF(cI.left(), cI.top() + 6, cI.width(), 18),
-                        Qt::AlignHCenter | Qt::AlignVCenter,
-                        QString::number(cp.ma, 'f', 1));
-            p->setFont(Theme::fontTiny());
-            p->drawText(QRectF(cI.left(), cI.bottom() - 14, cI.width(), 11),
-                        Qt::AlignHCenter, QStringLiteral("мА"));
+            p->drawText(cI, Qt::AlignCenter, v);
         } else {
             QFont cf = Theme::fontSmall();
             p->setFont(cf);
