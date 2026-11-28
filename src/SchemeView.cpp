@@ -5,6 +5,7 @@
 
 #include <QGraphicsEllipseItem>
 #include <QTimer>
+#include <QFontMetricsF>
 #include <QGraphicsItemGroup>
 #include <QGraphicsLineItem>
 #include <QGraphicsPathItem>
@@ -67,7 +68,10 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
     // Вид «Схема с подключениями»: своя компактная раскладка,
     // миниатюрные УТР и кольцо ВОЛС (без диагностики каналов)
     if (m_viewKind == ViewKind::Connections) {
-        rebuildConnections();
+        if (cfg.rows == 1)
+            rebuildLinear(cfg, true);   // в одну линию — общая раскладка
+        else
+            rebuildConnections();
         refreshAll();
         updateRelayLamps();
         return;
@@ -75,7 +79,7 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
 
     // Перегон в одну линию — своя раскладка (блоки схем под УТР)
     if (cfg.rows == 1) {
-        rebuildLinear(cfg);
+        rebuildLinear(cfg, false);
         return;
     }
 
@@ -725,19 +729,26 @@ void SchemeView::scaleDecorFrom(int before, const QPointF &org, qreal k)
 //   * кольцо ВОЛС — прямая линия на высоте портов; замыкающая линия
 //     станция — станция — пунктиром снизу;
 //   * блок АРМ — под станцией с АРМ, отвод от замыкающей линии.
-void SchemeView::rebuildLinear(const SchemeConfig &cfg)
+void SchemeView::rebuildLinear(const SchemeConfig &cfg, bool mini)
 {
+    // Карточка УТР: полная (каналы) или мини (упрощённая мнемосхема)
+    // мини-УТР в одну линию — крупнее (масштаб k): места по ширине хватает
+    constexpr qreal MiniK = 1.5;
+    const qreal CW = mini ? UtrMiniItem::W * MiniK : UtrItem::W;
+    const qreal CH = mini ? UtrMiniItem::H * MiniK : UtrItem::H;
+    const qreal CPortY = mini ? UtrMiniItem::PortY * MiniK : UtrItem::PortY;
     const bool compact = m_compact;          // «скрыть подключение»
-    constexpr qreal Gap = 34;                // УТР ↔ УТР внутри объекта
-    constexpr qreal OGap = 30;               // между рамками объектов
-    constexpr qreal Pad = 10;                // поле рамки объекта
+    // зазоры: у мини-УТР квадраты портов крупнее (масштаб) — шире
+    const qreal Gap = mini ? 60 : 34;        // УТР ↔ УТР внутри объекта
+    const qreal OGap = mini ? 40 : 30;       // между рамками объектов
+    const qreal Pad = mini ? 22 : 10;        // поле рамки объекта
     constexpr qreal BlockScale = 1.35;       // блоки под УТР — крупнее
     constexpr qreal Top = 64;                // верх рамок
     constexpr qreal NameH = 34;              // строка названия объекта
     constexpr qreal BlockGap = 10;           // зазор между блоками
     const qreal utrTop = Top + NameH;
-    const qreal pa = utrTop + UtrItem::PortY;      // высота портов ВОЛС
-    const qreal blocksTop = utrTop + UtrItem::H + 14;
+    const qreal pa = utrTop + CPortY;      // высота портов ВОЛС
+    const qreal blocksTop = utrTop + CH + 14;
 
     auto *title = m_scene->addSimpleText(cfg.name, Theme::fontTitle());
     title->setBrush(Theme::Text);
@@ -752,10 +763,15 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg)
         ob.idx = i;
         ob.x = x;
         const int n = qMax(1, int(o.utrs.size()));
-        ob.w = n * UtrItem::W + (n - 1) * Gap;
+        const qreal cardsW = n * CW + (n - 1) * Gap;
+        // рамка не уже названия объекта; УТР — по центру рамки
+        const qreal nameW = QFontMetricsF(Theme::fontBig())
+                                .horizontalAdvance(o.name) + 8;
+        ob.w = qMax(cardsW, nameW);
+        const qreal cx0 = x + (ob.w - cardsW) / 2;
         for (int k = 0; k < o.utrs.size(); ++k)
-            ob.utrX << x + k * (UtrItem::W + Gap);
-        ob.bottom = utrTop + UtrItem::H;
+            ob.utrX << cx0 + k * (CW + Gap);
+        ob.bottom = utrTop + CH;
         objs << ob;
         x += ob.w + 2 * Pad + OGap;
     }
@@ -772,11 +788,20 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg)
         t->setPos(ob.x + ob.w / 2 - t->boundingRect().width() / 2, Top + 4);
         t->setZValue(5);
         for (int k = 0; k < o.utrs.size(); ++k) {
-            auto *item = new UtrItem(o.utrs[k].module, o.utrs[k].label, true);
-            item->setPos(ob.utrX[k], utrTop);
-            item->setZValue(10);
-            m_scene->addItem(item);
-            m_items.insert(o.utrs[k].module, item);
+            if (mini) {
+                auto *item = new UtrMiniItem(o.utrs[k].module, o.utrs[k].label);
+                item->setScale(MiniK);
+                item->setPos(ob.utrX[k], utrTop);
+                item->setZValue(10);
+                m_scene->addItem(item);
+                m_miniItems.insert(o.utrs[k].module, item);
+            } else {
+                auto *item = new UtrItem(o.utrs[k].module, o.utrs[k].label, true);
+                item->setPos(ob.utrX[k], utrTop);
+                item->setZValue(10);
+                m_scene->addItem(item);
+                m_items.insert(o.utrs[k].module, item);
+            }
         }
         if (compact || o.innerBlocks.isEmpty())
             continue;
@@ -814,10 +839,10 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg)
     QRectF armRect;
     for (const Obj &ob : objs)
         if (ob.idx == armObj) {
-            armRect = QRectF(ob.x + ob.w / 2 - ArmBoxWFull / 2, ob.bottom + 14,
-                             ArmBoxWFull, ArmBoxHFull);
+            armRect = QRectF(ob.x + ob.w / 2 - qMax(CW, qreal(160)) / 2, ob.bottom + 14,
+                             qMax(CW, qreal(160)), ArmBoxHFull);
         }
-    qreal rowBottom = utrTop + UtrItem::H;
+    qreal rowBottom = utrTop + CH;
     for (const Obj &ob : objs)
         rowBottom = qMax(rowBottom, ob.bottom);
     if (!armRect.isNull())
@@ -870,7 +895,7 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg)
     };
     for (int i = 0; i + 1 < chain.size(); ++i) {
         QPainterPath pp;
-        pp.moveTo(chain[i].x + UtrItem::W + 7, pa);
+        pp.moveTo(chain[i].x + CW + 7, pa);
         pp.lineTo(chain[i + 1].x - 7, pa);
         addFiber(pp, fiberPen,
                  QStringLiteral("ВОЛС: %1 (ВОЛС 2) → %2 (ВОЛС 1)")
@@ -885,7 +910,7 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg)
         const N &a = chain.last();
         const N &b = chain.first();
         QPainterPath pp;
-        pp.moveTo(a.x + UtrItem::W + 7, pa);
+        pp.moveTo(a.x + CW + 7, pa);
         pp.lineTo(exitX, pa);
         pp.lineTo(exitX, laneY);
         pp.lineTo(enterX, laneY);

@@ -159,7 +159,7 @@ private:
     // Вид «Схема с подключениями»: компактная раскладка, мини-УТР и ВОЛС
     void rebuildConnections();
     // Полная мнемосхема в одну линию (rows = 1): блоки схем под УТР
-    void rebuildLinear(const SchemeConfig &cfg);
+    void rebuildLinear(const SchemeConfig &cfg, bool mini);
     void scaleDecorFrom(int before, const QPointF &org, qreal k);
     // Раунд 39: возвращает фактическую высоту колонны блоков
     // (минимальную по содержимому) — дорожки ВОЛС привязываются к ней
