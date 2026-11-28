@@ -4,6 +4,7 @@
 #include "UtrMiniItem.h"
 
 #include <QGraphicsEllipseItem>
+#include <QTimer>
 #include <QGraphicsItemGroup>
 #include <QGraphicsLineItem>
 #include <QGraphicsPathItem>
@@ -40,6 +41,11 @@ SchemeView::SchemeView(QWidget *parent)
 
 void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
 {
+    // После перестройки (любой из раскладок) — вписать схему в окно
+    QTimer::singleShot(0, this, [this]() {
+        if (m_autoFit)
+            fitScene();
+    });
     m_cfg = cfg;
     m_state = state;
     m_items.clear();
@@ -64,6 +70,12 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
         rebuildConnections();
         refreshAll();
         updateRelayLamps();
+        return;
+    }
+
+    // Перегон в одну линию — своя раскладка (блоки схем под УТР)
+    if (cfg.rows == 1) {
+        rebuildLinear(cfg);
         return;
     }
 
@@ -661,7 +673,8 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
     // обозначения), полное описание — в отдельном окне (двойной
     // щелчок или меню «Вид»).
     {
-        drawLegend(QPointF(MarginL, rows.last().bottomY + 40));
+        // легенда — в отдельном окне (меню «Вид → Легенда обозначений…»)
+        m_legendRect = QRectF();
     }
 
     // Обновление данных
@@ -689,6 +702,267 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
             m_scene->setSceneRect(sr.left(), sr.top(),
                                  needRight - sr.left(), sr.height());
     }
+}
+
+// Увеличить элементы m_decor, добавленные начиная с before (блоки схем
+// с лампами реле — дочерние элементы), относительно точки org: блок,
+// нарисованный шириной w/k, после масштаба k занимает ширину w
+void SchemeView::scaleDecorFrom(int before, const QPointF &org, qreal k)
+{
+    for (int i = before; i < m_decor.size(); ++i) {
+        QGraphicsItem *it = m_decor[i];
+        it->setTransformOriginPoint(it->mapFromScene(org));
+        it->setScale(k);
+    }
+}
+
+// --- Мнемосхема полная В ОДНУ ЛИНИЮ (rows = 1) ------------------------------
+// Раскладка для просмотра всего перегона на одном экране:
+//   * УТР объекта стоят РЯДОМ (без блоков между ними) — сцена узкая,
+//     масштаб «по окну» крупнее;
+//   * блоки схем объекта («Схема смены направления» с реле Ж/Ч/Н,
+//     извещения, увязки) — ПОД УТР объекта;
+//   * кольцо ВОЛС — прямая линия на высоте портов; замыкающая линия
+//     станция — станция — пунктиром снизу;
+//   * блок АРМ — под станцией с АРМ, отвод от замыкающей линии.
+void SchemeView::rebuildLinear(const SchemeConfig &cfg)
+{
+    const bool compact = m_compact;          // «скрыть подключение»
+    constexpr qreal Gap = 34;                // УТР ↔ УТР внутри объекта
+    constexpr qreal OGap = 30;               // между рамками объектов
+    constexpr qreal Pad = 10;                // поле рамки объекта
+    constexpr qreal BlockScale = 1.35;       // блоки под УТР — крупнее
+    constexpr qreal Top = 64;                // верх рамок
+    constexpr qreal NameH = 34;              // строка названия объекта
+    constexpr qreal BlockGap = 10;           // зазор между блоками
+    const qreal utrTop = Top + NameH;
+    const qreal pa = utrTop + UtrItem::PortY;      // высота портов ВОЛС
+    const qreal blocksTop = utrTop + UtrItem::H + 14;
+
+    auto *title = m_scene->addSimpleText(cfg.name, Theme::fontTitle());
+    title->setBrush(Theme::Text);
+    title->setPos(MarginL, 14);
+
+    struct Obj { int idx; qreal x; qreal w; QList<qreal> utrX; qreal bottom; };
+    QList<Obj> objs;
+    qreal x = MarginL + 40;                  // слева — место под замыкающую
+    for (int i = 0; i < cfg.objects.size(); ++i) {
+        const SchemeObject &o = cfg.objects[i];
+        Obj ob;
+        ob.idx = i;
+        ob.x = x;
+        const int n = qMax(1, int(o.utrs.size()));
+        ob.w = n * UtrItem::W + (n - 1) * Gap;
+        for (int k = 0; k < o.utrs.size(); ++k)
+            ob.utrX << x + k * (UtrItem::W + Gap);
+        ob.bottom = utrTop + UtrItem::H;
+        objs << ob;
+        x += ob.w + 2 * Pad + OGap;
+    }
+    const qreal contentRight = x - OGap;
+
+    // Названия, УТР, блоки под УТР
+    int armObj = -1;
+    for (Obj &ob : objs) {
+        const SchemeObject &o = cfg.objects[ob.idx];
+        if (o.arm && o.type == SchemeObject::Station)
+            armObj = ob.idx;
+        auto *t = m_scene->addSimpleText(o.name, Theme::fontBig());
+        t->setBrush(o.type == SchemeObject::Station ? Theme::Text : Theme::TextDim);
+        t->setPos(ob.x + ob.w / 2 - t->boundingRect().width() / 2, Top + 4);
+        t->setZValue(5);
+        for (int k = 0; k < o.utrs.size(); ++k) {
+            auto *item = new UtrItem(o.utrs[k].module, o.utrs[k].label, true);
+            item->setPos(ob.utrX[k], utrTop);
+            item->setZValue(10);
+            m_scene->addItem(item);
+            m_items.insert(o.utrs[k].module, item);
+        }
+        if (compact || o.innerBlocks.isEmpty())
+            continue;
+        // «Схема смены направления» — первой (слева/сверху), остальные — за ней
+        QStringList blocks = o.innerBlocks;
+        const QString dir = QStringLiteral("Схема смены направления");
+        if (blocks.removeAll(dir) > 0)
+            blocks.prepend(dir);
+        if (o.utrs.size() >= 2 && blocks.size() >= 2) {
+            // два УТР — блоки в ряд под ними
+            const int nb = blocks.size();
+            const qreal bw = (ob.w - (nb - 1) * BlockGap) / nb;
+            qreal maxH = 0;
+            for (int b = 0; b < nb; ++b) {
+                const QPointF org(ob.x + b * (bw + BlockGap), blocksTop);
+                const int before = m_decor.size();
+                const qreal h = drawInnerBlocks(QStringList(blocks[b]),
+                    QRectF(org, QSizeF(bw / BlockScale, 0)), o);
+                scaleDecorFrom(before, org, BlockScale);
+                maxH = qMax(maxH, h * BlockScale);
+            }
+            ob.bottom = blocksTop + maxH;
+        } else {
+            // один УТР (станция) — колонна блоков под ним
+            const QPointF org(ob.x, blocksTop);
+            const int before = m_decor.size();
+            const qreal h = drawInnerBlocks(blocks,
+                QRectF(org, QSizeF(ob.w / BlockScale, 0)), o);
+            scaleDecorFrom(before, org, BlockScale);
+            ob.bottom = blocksTop + h * BlockScale;
+        }
+    }
+
+    // Блок АРМ — под станцией с АРМ
+    QRectF armRect;
+    for (const Obj &ob : objs)
+        if (ob.idx == armObj) {
+            armRect = QRectF(ob.x + ob.w / 2 - ArmBoxWFull / 2, ob.bottom + 14,
+                             ArmBoxWFull, ArmBoxHFull);
+        }
+    qreal rowBottom = utrTop + UtrItem::H;
+    for (const Obj &ob : objs)
+        rowBottom = qMax(rowBottom, ob.bottom);
+    if (!armRect.isNull())
+        rowBottom = qMax(rowBottom, armRect.bottom());
+    const qreal frameBottom = rowBottom + 12;
+
+    // Пунктирные рамки объектов — одной высоты
+    QRectF lastFrame, firstFrame;
+    for (const Obj &ob : objs) {
+        const QRectF rc(ob.x - Pad, Top - 2, ob.w + 2 * Pad, frameBottom - Top + 2);
+        QPainterPath fp;
+        fp.addRoundedRect(rc, 12, 12);
+        auto *frame = new QGraphicsPathItem(fp);
+        frame->setPen(QPen(Theme::Line, 1.3, Qt::DashLine));
+        frame->setZValue(0);
+        m_scene->addItem(frame);
+        m_decor << frame;
+        if (firstFrame.isNull()) firstFrame = rc;
+        lastFrame = rc;
+        if (ob.idx == armObj)
+            m_armFrame = rc;
+    }
+
+    // --- Кольцо ВОЛС ------------------------------------------------------------
+    struct N { int module; qreal x; QString label; };
+    QList<N> chain;
+    for (const Obj &ob : objs) {
+        const SchemeObject &o = cfg.objects[ob.idx];
+        for (int k = 0; k < o.utrs.size(); ++k)
+            chain << N{ o.utrs[k].module, ob.utrX[k],
+                        QStringLiteral("%1 — %2").arg(o.name, o.utrs[k].label) };
+    }
+    const QPen fiberPen(Theme::Fiber, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    const QPen directPen(Theme::Fiber, 3.0, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin);
+    auto addFiber = [this](const QPainterPath &pp, const QPen &pen,
+                           const QString &tip, int a, int b) {
+        auto *it = new QGraphicsPathItem(pp);
+        it->setPen(pen);
+        it->setZValue(2);
+        it->setToolTip(tip);
+        m_scene->addItem(it);
+        m_decor << it;
+        FiberLink link;
+        link.item = it;
+        link.moduleA = a;
+        link.moduleB = b;
+        link.baseColor = pen.color();
+        link.baseTip = tip;
+        m_fiberLinks.append(link);
+    };
+    for (int i = 0; i + 1 < chain.size(); ++i) {
+        QPainterPath pp;
+        pp.moveTo(chain[i].x + UtrItem::W + 7, pa);
+        pp.lineTo(chain[i + 1].x - 7, pa);
+        addFiber(pp, fiberPen,
+                 QStringLiteral("ВОЛС: %1 (ВОЛС 2) → %2 (ВОЛС 1)")
+                     .arg(chain[i].label, chain[i + 1].label),
+                 chain[i].module, chain[i + 1].module);
+    }
+    // Замыкающая линия: последний УТР (ВОЛС 2) → вниз под схемой → первый (ВОЛС 1)
+    const qreal laneY = frameBottom + 34;
+    const qreal exitX = lastFrame.right() + 26;
+    const qreal enterX = firstFrame.left() - 26;
+    if (chain.size() >= 2) {
+        const N &a = chain.last();
+        const N &b = chain.first();
+        QPainterPath pp;
+        pp.moveTo(a.x + UtrItem::W + 7, pa);
+        pp.lineTo(exitX, pa);
+        pp.lineTo(exitX, laneY);
+        pp.lineTo(enterX, laneY);
+        pp.lineTo(enterX, pa);
+        pp.lineTo(b.x - 7, pa);
+        addFiber(pp, directPen,
+                 QStringLiteral("Линия ВОЛС станция — станция: %1 (ВОЛС 2) → %2 "
+                                "(ВОЛС 1)").arg(a.label, b.label),
+                 a.module, b.module);
+        auto *lbl = m_scene->addSimpleText(
+            QStringLiteral("Линия ВОЛС станция — станция"), Theme::fontNorm());
+        lbl->setBrush(Theme::Fiber.darker(140));
+        lbl->setPos((enterX + exitX) / 2 - lbl->boundingRect().width() / 2, laneY + 6);
+        m_decor << lbl;
+    }
+
+    // --- Блок АРМ и отвод от замыкающей линии ----------------------------------
+    if (!armRect.isNull() && !chain.isEmpty()) {
+        // точка отвода — на замыкающей линии у станции с АРМ: у последнего
+        // объекта — на выходе вправо, у первого — на входе слева
+        const bool armLast = armObj == objs.last().idx;
+        const qreal tapX = armLast ? (lastFrame.right() + exitX) / 2
+                                   : (enterX + firstFrame.left()) / 2;
+        QPainterPath p;
+        p.moveTo(tapX, pa);
+        p.lineTo(tapX, armRect.center().y());
+        p.lineTo(armLast ? armRect.right() : armRect.left(), armRect.center().y());
+        auto *w = new QGraphicsPathItem(p);
+        w->setPen(QPen(Theme::ArmWire, 2.5));
+        w->setZValue(1);
+        w->setToolTip(QStringLiteral(
+            "Ответвители АРМ на линии ВОЛС станция — станция"));
+        m_scene->addItem(w);
+        m_armItems << w;
+        auto *tap = new QGraphicsRectItem(tapX - 5, pa - 5, 10, 10);
+        tap->setBrush(Theme::ArmWire);
+        tap->setPen(QPen(Theme::Bg, 1));
+        tap->setZValue(3);
+        m_scene->addItem(tap);
+        m_armItems << tap;
+        auto *box = new QGraphicsRectItem(armRect);
+        box->setBrush(Theme::ArmBoxBg);
+        box->setPen(QPen(Theme::Ok, 1.6));
+        box->setZValue(3);
+        box->setToolTip(QStringLiteral(
+            "АРМ-ШН\nПодключён: линия ВОЛС станция — станция → оптические "
+            "ответвители (по направлению) → медиаконвертеры → АРМ-ШН"));
+        m_scene->addItem(box);
+        auto *lbl = new QGraphicsSimpleTextItem(QStringLiteral("АРМ-ШН"), box);
+        lbl->setFont(Theme::fontBig());
+        lbl->setBrush(Theme::Text);
+        lbl->setPos(armRect.center().x() - lbl->boundingRect().width() / 2,
+                    armRect.top() + 8);
+        auto *sub = new QGraphicsSimpleTextItem(QStringLiteral("к линии ВОЛС"), box);
+        sub->setFont(Theme::fontSmall());
+        sub->setBrush(Theme::TextDim);
+        sub->setPos(armRect.center().x() - sub->boundingRect().width() / 2,
+                    armRect.top() + 38);
+        auto *led = new QGraphicsEllipseItem(armRect.right() - 16, armRect.top() + 6,
+                                             11, 11, box);
+        led->setBrush(Theme::Muted);
+        led->setPen(Qt::NoPen);
+        m_armLed = led;
+        m_armBox = box;
+        m_armItems << box;
+    }
+
+    refreshAll();
+    updateRelayLamps();
+
+    // Легенда — в отдельном окне (меню «Вид → Легенда обозначений…»):
+    // на схеме не рисуется
+    m_legendRect = QRectF();
+    const qreal sceneW = qMax(exitX + 30, contentRight + 30);
+    const qreal sceneH = laneY + 40;
+    m_unconfiguredY = sceneH + 30;
+    m_scene->setSceneRect(0, 0, sceneW, sceneH);
 }
 
 qreal SchemeView::drawStationOrPoint(const SchemeObject &obj,
@@ -1376,7 +1650,7 @@ void SchemeView::retheme()
 {
     setBackgroundBrush(Theme::Bg);
     if (m_state)
-        rebuild(m_cfg, m_state);
+        rebuild(currentCfg(), m_state);
 }
 
 void SchemeView::refreshAll()
@@ -1529,7 +1803,7 @@ void SchemeView::setViewKind(ViewKind kind)
         return;
     m_viewKind = kind;
     if (m_state)
-        rebuild(m_cfg, m_state);
+        rebuild(currentCfg(), m_state);
 }
 
 // --- Вид «Мнемосхема упрощенная» ------------------------------------------
@@ -2345,7 +2619,8 @@ void SchemeView::rebuildConnections()
         // ниже замыкающей линии
         const qreal legY = rows.last().top - 2
                            + miniFrameH(m_compact, cfg) + 40 + 50;
-        drawLegend(QPointF(MarginL, legY));
+        Q_UNUSED(legY);   // легенда — в отдельном окне
+        m_legendRect = QRectF();
     }
 
     // v1.0.5 (П3): низ сцены — от низа рамки последнего ряда
@@ -2377,7 +2652,7 @@ void SchemeView::setCompact(bool on)
         return;
     m_compact = on;
     if (m_state)
-        rebuild(m_cfg, m_state);
+        rebuild(currentCfg(), m_state);
 }
 
 // Изменение числа рядов компоновки (Ctrl+ / Ctrl-): 0 — автоматически,
@@ -2388,7 +2663,7 @@ void SchemeView::setRows(int rows)
         return;
     m_cfg.rows = rows;
     if (m_state)
-        rebuild(m_cfg, m_state);
+        rebuild(currentCfg(), m_state);
 }
 
 void SchemeView::onSelectionChanged()
@@ -2408,6 +2683,7 @@ void SchemeView::wheelEvent(QWheelEvent *ev)
         const int delta = ev->angleDelta().y();
         if (delta == 0) { ev->ignore(); return; }
         const double f = (delta > 0) ? 1.15 : (1.0 / 1.15);
+        m_autoFit = false;
         scale(f, f);
         saveViewState();   // вид схемы сохраняется и восстанавливается
         ev->accept();
@@ -2459,14 +2735,38 @@ void SchemeView::mousePressEvent(QMouseEvent *ev)
     QGraphicsView::mousePressEvent(ev);
 }
 
-void SchemeView::zoomIn()  { scale(1.2, 1.2); saveViewState(); }
-void SchemeView::zoomOut() { scale(1.0 / 1.2, 1.0 / 1.2); saveViewState(); }
+void SchemeView::zoomIn()  { m_autoFit = false; scale(1.2, 1.2); saveViewState(); }
+void SchemeView::zoomOut() { m_autoFit = false; scale(1.0 / 1.2, 1.0 / 1.2); saveViewState(); }
 
 void SchemeView::zoomFit()
 {
-    const QRectF r = m_scene->sceneRect().adjusted(-20, -20, 20, 20);
-    fitInView(r, Qt::KeepAspectRatio);
+    m_autoFit = true;
+    fitScene();
     saveViewState();
+}
+
+void SchemeView::fitScene()
+{
+    const QRectF r = m_scene->sceneRect().adjusted(-10, -10, 10, 10);
+    if (r.isEmpty() || viewport()->width() < 50)
+        return;
+    fitInView(r, Qt::KeepAspectRatio);
+}
+
+void SchemeView::resizeEvent(QResizeEvent *ev)
+{
+    QGraphicsView::resizeEvent(ev);
+    if (m_autoFit)
+        fitScene();
+}
+
+SchemeConfig SchemeView::currentCfg() const
+{
+    if (!m_state || !m_state->scheme().valid)
+        return m_cfg;
+    SchemeConfig c = m_state->scheme();
+    c.rows = m_cfg.rows;
+    return c;
 }
 
 // Сохранение вида схемы (масштаб + центр) в настройках приложения.
@@ -2474,6 +2774,7 @@ void SchemeView::zoomFit()
 void SchemeView::saveViewState() const
 {
     QSettings s;
+    s.setValue(QStringLiteral("scheme/autofit"), m_autoFit);
     s.setValue(QStringLiteral("scheme/zoom"), double(transform().m11()));
     const QPointF c = mapToScene(viewport()->rect().center());
     s.setValue(QStringLiteral("scheme/center_x"), c.x());
@@ -2484,6 +2785,11 @@ void SchemeView::saveViewState() const
 void SchemeView::restoreViewState()
 {
     QSettings s;
+    m_autoFit = s.value(QStringLiteral("scheme/autofit"), true).toBool();
+    if (m_autoFit) {
+        fitScene();
+        return;
+    }
     if (!s.contains(QStringLiteral("scheme/zoom")))
         return;
     const double z = s.value(QStringLiteral("scheme/zoom")).toDouble();

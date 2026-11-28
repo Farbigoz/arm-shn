@@ -91,6 +91,10 @@ public:
     // при перезапуске приложения мнемосхема открывается в том же виде,
     // в котором её оставил оператор (настройки QSettings).
     void saveViewState() const;
+    // Масштаб «по окну»: включён — схема целиком вписывается в окно при
+    // любом изменении размера и перестройке; ручное приближение (+/−,
+    // Ctrl+колесо) его выключает, кнопка «домик» — включает снова
+    bool autoFit() const { return m_autoFit; }
     void restoreViewState();
 
     // Перекрасить схему после смены темы оформления
@@ -99,6 +103,7 @@ public:
 protected:
     // Ctrl + колесо мыши — масштабирование вокруг курсора
     void wheelEvent(QWheelEvent *ev) override;
+    void resizeEvent(QResizeEvent *ev) override;
     // Двойной щелчок по УТР — сигнал для открытия графиков АЦП
     void mouseDoubleClickEvent(QMouseEvent *ev) override;
     // Щелчок по строке канала УТР — сигнал для открытия графика канала
@@ -153,6 +158,9 @@ private:
                             qreal rowTop);
     // Вид «Схема с подключениями»: компактная раскладка, мини-УТР и ВОЛС
     void rebuildConnections();
+    // Полная мнемосхема в одну линию (rows = 1): блоки схем под УТР
+    void rebuildLinear(const SchemeConfig &cfg);
+    void scaleDecorFrom(int before, const QPointF &org, qreal k);
     // Раунд 39: возвращает фактическую высоту колонны блоков
     // (минимальную по содержимому) — дорожки ВОЛС привязываются к ней
     qreal drawInnerBlocks(const QStringList &blocks, const QRectF &rc,
@@ -241,6 +249,11 @@ public:
     void forceRelayUpdate() { updateRelayLamps(); }
 private:
     qreal m_unconfiguredY = 0;
+    bool m_autoFit = true;
+    void fitScene();
+    // Схема для перестройки: текущая схема AppState (не устаревшая копия)
+    // с выбранным оператором числом рядов
+    SchemeConfig currentCfg() const;
     int m_unconfiguredCount = 0;
     bool m_compact = false;    // «скрыть подключение»
     ViewKind m_viewKind = ViewKind::Mnemo;  // вид отображения схемы

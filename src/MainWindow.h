@@ -126,6 +126,9 @@ private:
     void appendLog(const QString &msg);
     void appendArchiveLog(const QString &msg);   // журнал архива
     void updateStatusBar();
+    // Строка состояния перегона над схемой: «в норме» / обрывы ВОЛС и
+    // УТР без данных — по ЖИВОМУ приёму (то же, что включает реле)
+    void updateStatusBanner();
     void startRecordingIfConfigured();
     void cleanupArchiveNow();
     // Синхронизация кнопок тулбара с видимостью панелей
@@ -197,6 +200,9 @@ private:
     QMap<QPair<int, int>, ChannelGraphWindow *> m_channelGraphs;
 
     QTimer *m_clockTimer = nullptr;
+    QLabel *m_statusBanner = nullptr;
+    QTimer *m_bannerTimer = nullptr;
+    qint64  m_startMs = 0;
     QTimer *m_cleanupTimer = nullptr;
     bool m_networkUp = false;
     // Очередной started (от play()) — продолжение уже идущего

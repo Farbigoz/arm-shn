@@ -277,7 +277,17 @@ int main(int argc, char *argv[])
     if (parser.isSet(winShotOpt)) {
         const QString out = parser.value(winShotOpt);
         injectDemoData(w.appState());
-        w.resize(1500, 900);
+        {
+            // размер окна — из --render-size (по умолчанию 1500x900)
+            int ww = 1500, wh = 900;
+            const QString sz = parser.value(renderSizeOpt);
+            const int xi = sz.indexOf('x');
+            if (xi > 0) {
+                ww = qMax(400, sz.left(xi).toInt());
+                wh = qMax(300, sz.mid(xi + 1).toInt());
+            }
+            w.resize(ww, wh);
+        }
         w.show();
         QTimer::singleShot(2500, &app, [&w, &app, out]() {
             const QPixmap pm = w.grab();

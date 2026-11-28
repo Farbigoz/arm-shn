@@ -247,10 +247,9 @@ void UtrItem::paint(QPainter *p, const QStyleOptionGraphicsItem *, QWidget *)
     p->setPen(QPen(frame, m_alive ? 1.4 : 2.4));
     p->drawRoundedRect(box, 5, 5);
 
+    paintHeader(p);       // шапка — цветом состояния, без приглушения
     if (!m_alive)
         p->setOpacity(0.55); // данные устарели — содержимое приглушается
-
-    paintHeader(p);
     paintPower(p);
 
     const double rowTop = 66.0, rowH = 70.0;
@@ -306,24 +305,35 @@ void UtrItem::drawFiberPort(QPainter *p, int port, double itemW,
 
 void UtrItem::paintHeader(QPainter *p)
 {
-    p->setBrush(Theme::PanelHi);
+    // Шапка — цветом состояния: на связи — светло-зелёная, нет данных —
+    // фиолетовая (видно издалека, без чтения мелких подписей)
+    if (m_alive) {
+        QColor ok = Theme::Ok;
+        ok.setAlpha(Theme::isLight() ? 70 : 90);
+        p->setBrush(Theme::PanelHi);
+        p->setPen(Qt::NoPen);
+        p->drawRoundedRect(QRectF(2, 2, W - 4, 38), 4, 4);
+        p->setBrush(ok);
+    } else {
+        p->setBrush(Theme::Magenta);
+    }
     p->setPen(Qt::NoPen);
     QPainterPath ph;
     ph.addRoundedRect(QRectF(2, 2, W - 4, 38), 4, 4);
     p->drawPath(ph);
 
     p->setFont(Theme::fontBig());
-    p->setPen(Theme::Text);
+    p->setPen(m_alive ? Theme::Text : QColor(Qt::white));
     p->drawText(QRectF(10, 2, W - 104, 38), Qt::AlignVCenter | Qt::AlignLeft,
                 m_label);
 
     // Адрес и IP УТР (столбиком в правом верхнем углу)
     p->setFont(Theme::fontTiny());
-    p->setPen(Theme::TextDim);
+    p->setPen(m_alive ? Theme::TextDim : QColor(Qt::white));
     p->drawText(QRectF(W - 92, 3, 68, 16),
                 Qt::AlignVCenter | Qt::AlignRight,
                 QStringLiteral("адр %1").arg(m_module));
-    p->setPen(m_alive ? Theme::Info : Theme::Muted);
+    p->setPen(m_alive ? Theme::Info : QColor(Qt::white));
     p->drawText(QRectF(W - 92, 19, 68, 16),
                 Qt::AlignVCenter | Qt::AlignRight,
                 utrIp());

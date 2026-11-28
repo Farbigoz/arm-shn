@@ -6,6 +6,7 @@
 #include "LegendWindow.h"
 #include "PlaybackPanel.h"
 #include "Version.h"
+#include "FiberDiag.h"
 #include "RelayController.h"   // v1.0.6: USB-реле MP709 (сигнализация ошибок)
 #include "SchemeView.h"
 #include "Theme.h"
@@ -370,7 +371,26 @@ void MainWindow::buildUi()
 
     // Схема в центре
     m_view = new SchemeView(this);
-    setCentralWidget(m_view);
+    // Строка состояния перегона — над схемой, крупно
+    {
+        auto *central = new QWidget(this);
+        auto *lay = new QVBoxLayout(central);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(0);
+        m_statusBanner = new QLabel(central);
+        m_statusBanner->setWordWrap(true);
+        m_statusBanner->setMinimumHeight(44);
+        m_statusBanner->setTextFormat(Qt::RichText);
+        lay->addWidget(m_statusBanner);
+        lay->addWidget(m_view, 1);
+        setCentralWidget(central);
+        m_startMs = QDateTime::currentMSecsSinceEpoch();
+        m_bannerTimer = new QTimer(this);
+        m_bannerTimer->setInterval(500);
+        connect(m_bannerTimer, &QTimer::timeout,
+                this, &MainWindow::updateStatusBanner);
+        m_bannerTimer->start();
+    }
     connect(m_view, &SchemeView::utrSelected,
             this, &MainWindow::onUtrSelected);
     connect(m_view, &SchemeView::utrActivated,
@@ -1590,4 +1610,75 @@ void MainWindow::closeEvent(QCloseEvent *ev)
     stopNetwork();
     m_state->setRecording(false);
     QMainWindow::closeEvent(ev);
+}
+
+
+// Строка состояния перегона: всё, что включает реле сигнализации, — крупно
+// над схемой. Источник — живой приём (во время воспроизведения архива на
+// схеме архив, а здесь — что происходит на перегоне сейчас).
+void MainWindow::updateStatusBanner()
+{
+    if (!m_statusBanner || !m_state)
+        return;
+    const SchemeConfig &sc = m_state->scheme();
+    QHash<int, QString> where;               // УТР → «УТР N (объект)»
+    int total = 0, alive = 0;
+    const quint64 now = quint64(QDateTime::currentMSecsSinceEpoch());
+    const int ttl = m_state->settings().ttlMs;
+    QStringList errors;
+    const bool warmup = qint64(now) - m_startMs < qint64(ttl);
+    for (const SchemeObject &o : sc.objects) {
+        for (const UtrDesc &u : o.utrs) {
+            ++total;
+            where[u.module] = QStringLiteral("УТР %1 (%2)").arg(u.module).arg(o.name);
+            const auto it = m_state->liveUtrs().constFind(u.module);
+            const bool ok = it != m_state->liveUtrs().constEnd()
+                            && utr::utrAlive(it.value(), now, ttl);
+            if (ok)
+                ++alive;
+            else if (!warmup)
+                errors << QStringLiteral("%1: нет данных").arg(where[u.module]);
+        }
+    }
+    const fiber::Result fr = m_state->liveFiberHealth();
+    for (const fiber::Link &l : fr.links) {
+        if (l.state != fiber::LinkState::Broken)
+            continue;
+        errors.prepend(l.armLink
+            ? QStringLiteral("ОБРЫВ ВОЛС на линии АРМ: между %1 и %2")
+                  .arg(where.value(l.moduleA), where.value(l.moduleB))
+            : QStringLiteral("ОБРЫВ ВОЛС между %1 и %2")
+                  .arg(where.value(l.moduleA), where.value(l.moduleB)));
+    }
+
+    QString text, bg, fg, border;
+    const bool light = Theme::isLight();
+    if (!errors.isEmpty()) {
+        text = QStringLiteral("&#9888; ") + errors.join(QStringLiteral(" &nbsp;•&nbsp; "));
+        bg = light ? QStringLiteral("#fdecea") : QStringLiteral("#4a1c1c");
+        fg = light ? QStringLiteral("#b71c1c") : QStringLiteral("#ffb4ab");
+        border = QStringLiteral("#d32f2f");
+    } else if (alive == 0) {
+        text = QStringLiteral("Ожидание данных от УТР…");
+        bg = light ? QStringLiteral("#eceff1") : QStringLiteral("#263238");
+        fg = light ? QStringLiteral("#455a64") : QStringLiteral("#b0bec5");
+        border = QStringLiteral("#90a4ae");
+    } else {
+        text = QStringLiteral("&#10004; Перегон в норме — УТР на связи: %1 из %2")
+                   .arg(alive).arg(total);
+        bg = light ? QStringLiteral("#e8f5e9") : QStringLiteral("#1b3a1f");
+        fg = light ? QStringLiteral("#1b5e20") : QStringLiteral("#a5d6a7");
+        border = QStringLiteral("#43a047");
+    }
+    if (m_state->isPlaybackMode())
+        text += QStringLiteral(" <span style='font-weight:normal; font-size:14px'>"
+                               "(сейчас на перегоне; на схеме — архив)</span>");
+    const QString css = QStringLiteral(
+        "QLabel { background:%1; color:%2; border-bottom:3px solid %3;"
+        " font-size:20px; font-weight:bold; padding:8px 16px; }")
+        .arg(bg, fg, border);
+    if (m_statusBanner->styleSheet() != css)
+        m_statusBanner->setStyleSheet(css);
+    if (m_statusBanner->text() != text)
+        m_statusBanner->setText(text);
 }
