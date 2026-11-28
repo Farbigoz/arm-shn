@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(arm_shn
-    VERSION 1.2.1
+    VERSION 1.3.0
     DESCRIPTION "АРМ-ШН: рабочее место электромеханика СЦБ для мониторинга устройств УТР на перегоне с ЧКАБ"
     LANGUAGES CXX)
 
