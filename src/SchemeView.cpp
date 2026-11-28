@@ -64,6 +64,10 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
     m_armUtrBottom = 0;
     m_armMiniUtrX = 0;
     m_relayLamps.clear();
+    m_hdrDirBox = nullptr;
+    m_hdrDirText = nullptr;
+    m_hdrCtlBox = nullptr;
+    m_hdrCtlText = nullptr;
 
     // Вид «Схема с подключениями»: своя компактная раскладка,
     // миниатюрные УТР и кольцо ВОЛС (без диагностики каналов)
@@ -264,6 +268,7 @@ void SchemeView::rebuild(const SchemeConfig &cfg, AppState *state)
     auto *title = m_scene->addSimpleText(cfg.name, Theme::fontTitle());
     title->setBrush(Theme::Text);
     title->setPos(MarginL, 20);
+    drawPeregonHeader(QPointF(title->sceneBoundingRect().right() + 60, 16));
 
     // --- Объекты ---------------------------------------------------------------
     // Раунд 39: высота колонн блоков теперь минимальная по содержимому —
@@ -753,6 +758,7 @@ void SchemeView::rebuildLinear(const SchemeConfig &cfg, bool mini)
     auto *title = m_scene->addSimpleText(cfg.name, Theme::fontTitle());
     title->setBrush(Theme::Text);
     title->setPos(MarginL, 14);
+    drawPeregonHeader(QPointF(title->sceneBoundingRect().right() + 60, 10));
 
     struct Obj { int idx; qreal x; qreal w; QList<qreal> utrX; qreal bottom; };
     QList<Obj> objs;
@@ -1751,6 +1757,7 @@ void SchemeView::updateRelayLamps()
     //  * реле Ж полярности (канал К/ОК, STATE нечётного индекса УТР):
     //    pos_i_lo (STATE 3 или 9) — ЗЕЛЁНЫЙ (под током), любое другое
     //    значение — КРАСНЫЙ (без тока), нет данных — СЕРЫЙ.
+    updatePeregonHeader();
     if (!m_state || m_relayLamps.isEmpty())
         return;
     for (RelayLamp &rl : m_relayLamps) {
@@ -1812,6 +1819,127 @@ void SchemeView::updateRelayLamps()
             }
         }
     }
+}
+
+// --- Шапка перегона: направление и контроль --------------------------------
+// Направление перегона — как лампы Ч/Н «Схемы смены направления»: канал
+// Н/ОН УТР 1 каждой С/У, tran_* — Ч (чётное, жёлтый), recv_* — Н
+// (нечётное, зелёный). Все С/У согласны — буква; расходятся или нет
+// данных — «не определено» (серый), в подсказке — по С/У.
+// Контроль перегона — УТР выдаёт напряжение (передаёт, tran_*) по линии
+// К/ОК: хотя бы один УТР перегона — «ЕСТЬ» (зелёный), иначе «НЕТ» (красный).
+// Состояние — отображаемое (живой приём или архив при воспроизведении).
+void SchemeView::drawPeregonHeader(const QPointF &topLeft)
+{
+    const QFont lf = Theme::fontBig();
+    qreal x = topLeft.x();
+    const qreal y = topLeft.y();
+    auto addLabel = [&](const QString &text) {
+        auto *t = m_scene->addSimpleText(text, lf);
+        t->setBrush(Theme::TextDim);
+        t->setPos(x, y + 4);
+        t->setZValue(5);
+        m_decor << t;
+        x += t->boundingRect().width() + 10;
+    };
+    auto addBox = [&](qreal w, QGraphicsRectItem *&box,
+                      QGraphicsSimpleTextItem *&txt) {
+        box = new QGraphicsRectItem(x, y, w, 34);
+        box->setPen(QPen(Theme::Frame, 1.4));
+        box->setBrush(Theme::Muted);
+        box->setZValue(5);
+        m_scene->addItem(box);
+        m_decor << box;
+        txt = new QGraphicsSimpleTextItem(box);
+        QFont bf = Theme::fontBig();
+        bf.setBold(true);
+        txt->setFont(bf);
+        txt->setZValue(6);
+        x += w + 40;
+    };
+    addLabel(QStringLiteral("Направление перегона:"));
+    addBox(190, m_hdrDirBox, m_hdrDirText);
+    addLabel(QStringLiteral("Контроль перегона:"));
+    addBox(120, m_hdrCtlBox, m_hdrCtlText);
+    updatePeregonHeader();
+}
+
+void SchemeView::updatePeregonHeader()
+{
+    if (!m_state || !m_hdrDirBox || !m_hdrCtlBox)
+        return;
+    const SchemeConfig &sc = m_state->scheme();
+    auto setBox = [](QGraphicsRectItem *box, QGraphicsSimpleTextItem *txt,
+                     const QString &text, const QColor &bg, const QColor &fg,
+                     const QString &tip) {
+        if (txt->text() != text)
+            txt->setText(text);
+        txt->setBrush(fg);
+        const QRectF r = box->rect();
+        const QRectF br = txt->boundingRect();
+        txt->setPos(r.center().x() - br.width() / 2, r.center().y() - br.height() / 2);
+        box->setBrush(bg);
+        box->setPen(QPen(bg == Theme::Muted ? Theme::Frame : bg.darker(130), 1.4));
+        box->setToolTip(tip);
+    };
+
+    // Направление: Н/ОН УТР 1 каждой сигнальной установки
+    int nCh = 0, nN = 0, nSu = 0;
+    QStringList perSu;
+    for (const SchemeObject &o : sc.objects) {
+        if (o.type != SchemeObject::SignalPoint || o.utrs.isEmpty())
+            continue;
+        ++nSu;
+        const utr::UtrData d = m_state->utr(o.utrs.first().module);
+        const bool alive = m_state->isAlive(d);
+        const int st = d.ch[utr::ChNOn].state;
+        QString v;
+        if (!alive) v = QStringLiteral("нет данных");
+        else if (st >= 7 && st <= 12) { ++nCh; v = QStringLiteral("Ч"); }
+        else if (st >= 1 && st <= 6) { ++nN; v = QStringLiteral("Н"); }
+        else v = QStringLiteral("покой");
+        perSu << QStringLiteral("%1: %2").arg(o.name, v);
+    }
+    const QString dirTip = QStringLiteral(
+        "Направление перегона — канал Н/ОН УТР 1 сигнальных установок "
+        "(tran — Ч, recv — Н):\n") + perSu.join(QLatin1Char('\n'));
+    if (nSu > 0 && nCh == nSu)
+        setBox(m_hdrDirBox, m_hdrDirText, QStringLiteral("Ч — чётное"),
+               Theme::Fiber, Theme::TextDark, dirTip);
+    else if (nSu > 0 && nN == nSu)
+        setBox(m_hdrDirBox, m_hdrDirText, QStringLiteral("Н — нечётное"),
+               Theme::Ok, QColor(Qt::white), dirTip);
+    else
+        setBox(m_hdrDirBox, m_hdrDirText, QStringLiteral("не определено"),
+               Theme::Muted, Theme::TextDark, dirTip);
+
+    // Контроль: хотя бы один УТР передаёт по К/ОК
+    QStringList tx;
+    bool anyAlive = false;
+    for (const SchemeObject &o : sc.objects)
+        for (const UtrDesc &u : o.utrs) {
+            const utr::UtrData d = m_state->utr(u.module);
+            if (!m_state->isAlive(d))
+                continue;
+            anyAlive = true;
+            const int st = d.ch[utr::ChKOk].state;
+            if (st >= 7 && st <= 12)
+                tx << QStringLiteral("УТР %1 (%2)").arg(u.module).arg(o.name);
+        }
+    if (!anyAlive)
+        setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("—"),
+               Theme::Muted, Theme::TextDark,
+               QStringLiteral("Контроль перегона: нет данных от УТР"));
+    else if (!tx.isEmpty())
+        setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("ЕСТЬ"),
+               Theme::Ok, QColor(Qt::white),
+               QStringLiteral("Контроль перегона: напряжение по К/ОК выдаёт ")
+                   + tx.join(QStringLiteral(", ")));
+    else
+        setBox(m_hdrCtlBox, m_hdrCtlText, QStringLiteral("НЕТ"),
+               Theme::Err, QColor(Qt::white),
+               QStringLiteral("Контроль перегона: ни один УТР не выдаёт "
+                              "напряжение по К/ОК"));
 }
 
 void SchemeView::setArmOnline(bool online)
@@ -2018,6 +2146,7 @@ void SchemeView::rebuildConnections()
     auto *title = m_scene->addSimpleText(cfg.name, Theme::fontTitle());
     title->setBrush(Theme::Text);
     title->setPos(MarginL, 20);
+    drawPeregonHeader(QPointF(title->sceneBoundingRect().right() + 60, 16));
 
     // Объекты: название, мини-УТР, колонна блоков, пунктирная рамка
     // Раунд 41: objIdx — объект (для положения кросса под его

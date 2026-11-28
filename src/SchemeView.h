@@ -195,6 +195,14 @@ private:
                                        QGraphicsItem *parent);
     void ensureUnconfiguredRow();
     void updateRelayLamps();   // обновить реле Н/Ж по данным AppState
+    // Шапка перегона: направление (Н/ОН С/У, как лампы Ч/Н) и контроль
+    // перегона (УТР передаёт по К/ОК) — справа от названия перегона
+    void drawPeregonHeader(const QPointF &topLeft);
+    void updatePeregonHeader();
+    QGraphicsRectItem *m_hdrDirBox = nullptr;
+    QGraphicsSimpleTextItem *m_hdrDirText = nullptr;
+    QGraphicsRectItem *m_hdrCtlBox = nullptr;
+    QGraphicsSimpleTextItem *m_hdrCtlText = nullptr;
 
     QGraphicsScene *m_scene = nullptr;
     AppState *m_state = nullptr;
